@@ -90,6 +90,8 @@ glossary.json     术语表
 - `frames_full/`：全帧检测抽取的采样帧。
 - `frame_ocr.json` / `text_timeline.json` / `matched.json`：全帧识别与匹配缓存。
 - `ocr.json` / `asr.json`：旧裁剪模式与语音识别缓存（`--refresh` 可重新生成）。
+- 缓存按 OCR、ASR、时间轨和匹配阶段独立失效；修改 LLM 模型、温度或 API
+  配置不会清理已有缓存，需要重新识别时使用 `--refresh`。
 - `original.json` / `original_corrected.json`：判定与纠错后的原文。
 - `translated.json`：译文。
 - `quality_report.json` / `review.md`：质量报告与人工审核清单。

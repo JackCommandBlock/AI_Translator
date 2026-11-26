@@ -36,6 +36,29 @@ from config import Config
 
 _PIPELINE_LOGGER = logging.getLogger("pipeline")
 
+_CACHE_META_VERSION = 2
+_STAGE_CACHE_FILES = {
+    "full_frame_ocr": (
+        "frame_ocr.json",
+        "text_timeline.json",
+        "matched.json",
+        "positions.json",
+    ),
+    "crop_ocr": ("ocr.json", "positions.json"),
+    "asr": ("asr.json", "matched.json", "positions.json", "audio.wav"),
+    "timeline": ("text_timeline.json", "matched.json", "positions.json"),
+    "matching": ("matched.json", "positions.json"),
+    "positioning": ("positions.json",),
+}
+_VIDEO_CACHE_DIRS = (
+    "frames",
+    "frames_mid",
+    "frames_full",
+    "position_frames",
+    "position_render",
+    "position_tmp",
+)
+
 
 def log(msg: str, *args) -> None:
     _PIPELINE_LOGGER.info(msg, *args)
@@ -57,39 +80,56 @@ def _load_cache(path: Path, force: bool):
     return None
 
 
-def _input_signature(cfg: Config) -> dict:
-    """根据输入工作文件与影响缓存的关键配置生成签名。"""
-    def file_sig(path: str) -> dict:
-        p = Path(path)
-        if not p.exists():
-            return {"path": str(p.resolve()), "exists": False}
-        st = p.stat()
-        return {
-            "path": str(p.resolve()),
-            "exists": True,
-            "size": st.st_size,
-            "mtime_ns": st.st_mtime_ns,
-        }
-
+def _file_signature(path: str) -> dict:
+    p = Path(path)
+    if not p.exists():
+        return {"path": str(p.resolve()), "exists": False}
+    st = p.stat()
     return {
-        "video": file_sig(cfg.video_path),
-        "ass": file_sig(cfg.ass_path),
-        "config": {
+        "path": str(p.resolve()),
+        "exists": True,
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+    }
+
+
+def _cache_signatures(cfg: Config) -> dict:
+    """生成各阶段独立的缓存签名。
+
+    LLM 模型、温度、API 与批量参数不属于缓存输入：修改它们只影响本次新发起的
+    LLM 请求，不应使已经完成的 OCR/ASR 结果失效。
+    """
+    return {
+        "version": _CACHE_META_VERSION,
+        "files": {
+            "video": _file_signature(cfg.video_path),
+            "ass": _file_signature(cfg.ass_path),
+        },
+        "full_frame_ocr": {
             "source_lang": cfg.source_lang,
-            "target_lang": cfg.target_lang,
-            "model": cfg.model,
-            "subtitle_region": list(cfg.subtitle_region),
-            "ocr_mode": cfg.ocr_mode,
-            "frame_sample_strategy": cfg.frame_sample_strategy,
-            "frames_per_event": cfg.frames_per_event,
-            "asr_similarity_threshold": cfg.asr_similarity_threshold,
-            "text_track_gap_ms": cfg.text_track_gap_ms,
-            "use_ass_type_hint": cfg.use_ass_type_hint,
-            "asr_model_size": cfg.asr_model_size,
-            "asr_backend": cfg.asr_backend,
             "ocr_backend": cfg.ocr_backend,
-            "glossary_path": str(cfg.glossary_file()),
-            "glossary_name": cfg.glossary_name,
+            "frame_sample_strategy": getattr(cfg, "frame_sample_strategy", "union"),
+            "frames_per_event": getattr(cfg, "frames_per_event", 3),
+        },
+        "crop_ocr": {
+            "source_lang": cfg.source_lang,
+            "ocr_backend": cfg.ocr_backend,
+            "subtitle_region": list(cfg.subtitle_region),
+            "frames_per_event": getattr(cfg, "frames_per_event", 3),
+            "ocr_confidence_threshold": getattr(cfg, "ocr_confidence_threshold", 0.6),
+        },
+        "asr": {
+            "source_lang": cfg.source_lang,
+            "asr_backend": cfg.asr_backend,
+            "asr_model_size": cfg.asr_model_size,
+            "asr_device": getattr(cfg, "asr_device", "auto"),
+        },
+        "timeline": {
+            "text_track_gap_ms": cfg.text_track_gap_ms,
+        },
+        "matching": {
+            "asr_similarity_threshold": cfg.asr_similarity_threshold,
+            "use_ass_type_hint": cfg.use_ass_type_hint,
             "use_style_match": getattr(cfg, "use_style_match", True),
             "style_match_weight": getattr(cfg, "style_match_weight", 0.8),
             "style_similarity_min": getattr(cfg, "style_similarity_min", 0.35),
@@ -98,23 +138,138 @@ def _input_signature(cfg: Config) -> dict:
             "style_bold_weight": getattr(cfg, "style_bold_weight", 0.5),
             "style_position_weight": getattr(cfg, "style_position_weight", 0.3),
         },
+        "positioning": {
+            "positioning_long_edge": getattr(cfg, "positioning_long_edge", 1280),
+            "positioning_gap_min": getattr(cfg, "positioning_gap_min", 12.0),
+            "positioning_gap_default": getattr(cfg, "positioning_gap_default", 36.0),
+            "positioning_gap_max": getattr(cfg, "positioning_gap_max", 80.0),
+            "positioning_top_margin": getattr(cfg, "positioning_top_margin", 24.0),
+            "positioning_side_margin": getattr(cfg, "positioning_side_margin", 48.0),
+            "positioning_max_candidates": getattr(cfg, "positioning_max_candidates", 6),
+            "positioning_reuse_bonus": getattr(cfg, "positioning_reuse_bonus", 0.3),
+            "positioning_history_cap": getattr(cfg, "positioning_history_cap", 8),
+            "positioning_use_binary_search": getattr(cfg, "positioning_use_binary_search", True),
+            "positioning_search_iterations": getattr(cfg, "positioning_search_iterations", 9),
+            "positioning_reuse_tolerance": getattr(cfg, "positioning_reuse_tolerance", 48.0),
+        },
     }
 
 
+def _legacy_changed_stages(old_config: dict, signatures: dict) -> set[str]:
+    """把旧版聚合签名迁移为阶段签名，保留仍然有效的 OCR 缓存。"""
+    keys_by_stage = {
+        "full_frame_ocr": (
+            "source_lang",
+            "ocr_backend",
+            "frame_sample_strategy",
+            "frames_per_event",
+        ),
+        "crop_ocr": (
+            "source_lang",
+            "ocr_backend",
+            "subtitle_region",
+            "frames_per_event",
+        ),
+        "asr": ("source_lang", "asr_backend", "asr_model_size"),
+        "timeline": ("text_track_gap_ms",),
+        "matching": (
+            "asr_similarity_threshold",
+            "use_ass_type_hint",
+            "use_style_match",
+            "style_match_weight",
+            "style_similarity_min",
+            "style_color_weight",
+            "style_outline_weight",
+            "style_bold_weight",
+            "style_position_weight",
+        ),
+        "positioning": (),
+    }
+    changed = set()
+    for stage, keys in keys_by_stage.items():
+        for key in keys:
+            if key in old_config and old_config[key] != signatures[stage].get(key):
+                changed.add(stage)
+                break
+    return changed
+
+
+def _clear_stage_caches(work: Path, stages: set[str]) -> None:
+    filenames = []
+    for stage in sorted(stages):
+        filenames.extend(_STAGE_CACHE_FILES.get(stage, ()))
+    unique = list(dict.fromkeys(filenames))
+    if unique:
+        log("清除失效缓存：%s", ", ".join(unique))
+    for filename in unique:
+        path = work / filename
+        if path.exists():
+            path.unlink()
+
+
+def _clear_video_caches(work: Path) -> None:
+    """输入文件变化时清理按旧时间轴抽取的画面，避免复用旧帧。"""
+    for dirname in _VIDEO_CACHE_DIRS:
+        path = work / dirname
+        if path.is_dir():
+            shutil.rmtree(path)
+
+
 def _prepare_work_dir(cfg: Config, work: Path) -> None:
-    """输入工作文件或关键配置变化时，清除 work 文件夹内的全部缓存。"""
+    """按阶段清除失效缓存，不因 LLM 配置变化刷新缓存。"""
     work = Path(work)
     meta_path = work / ".cache_meta.json"
-    signature = _input_signature(cfg)
-    if work.exists():
-        old = _read_json(meta_path) if meta_path.exists() else None
-        if old == signature:
-            return
-        log("输入文件或配置发生变化，清除 work 文件夹缓存")
-        import shutil
-        shutil.rmtree(work, ignore_errors=True)
+    signatures = _cache_signatures(cfg)
+    old = _read_json(meta_path) if meta_path.exists() else None
+
+    if isinstance(old, dict) and old.get("version") == _CACHE_META_VERSION:
+        changed = {
+            stage
+            for stage in _STAGE_CACHE_FILES
+            if old.get(stage) != signatures.get(stage)
+        }
+        old_files = old.get("files")
+        if old_files != signatures["files"]:
+            changed.update(_STAGE_CACHE_FILES)
+        if not isinstance(old_files, dict):
+            old_files = {}
+        if old_files.get("video") != signatures["files"]["video"]:
+            audio_path = work / "audio.wav"
+            if audio_path.exists():
+                audio_path.unlink()
+        if old_files != signatures["files"]:
+            _clear_video_caches(work)
+        if changed:
+            _clear_stage_caches(work, changed)
+    elif isinstance(old, dict):
+        old_files = {
+            "video": old.get("video"),
+            "ass": old.get("ass"),
+        }
+        old_config = old.get("config")
+        if old_files != signatures["files"]:
+            changed = set(_STAGE_CACHE_FILES)
+        elif isinstance(old_config, dict):
+            changed = _legacy_changed_stages(old_config, signatures)
+        else:
+            changed = set(_STAGE_CACHE_FILES)
+        if old_files != signatures["files"]:
+            _clear_video_caches(work)
+        if changed:
+            _clear_stage_caches(work, changed)
+        log("已升级缓存签名，后续将按 OCR/ASR 等阶段独立失效")
+    elif work.exists():
+        stale_stages = {
+            stage
+            for stage, filenames in _STAGE_CACHE_FILES.items()
+            if any((work / filename).exists() for filename in filenames)
+        }
+        if stale_stages:
+            _clear_stage_caches(work, stale_stages)
+        _clear_video_caches(work)
+
     work.mkdir(parents=True, exist_ok=True)
-    _write_json(meta_path, signature)
+    _write_json(meta_path, signatures)
 
 
 def _extract_subtitle_crops(cfg: Config, ass, work: Path) -> dict[int, object]:
