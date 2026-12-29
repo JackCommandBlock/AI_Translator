@@ -1,11 +1,11 @@
 """大模型翻译客户端，调用方式参考 gemini_example.py。"""
 from __future__ import annotations
 
-import json
 import logging
-import re
 import time
 from typing import Any
+
+from json_utils import parse_json_response
 
 from .client import build_client, chat_completion
 
@@ -15,27 +15,7 @@ logger = logging.getLogger("pipeline.translate")
 
 def _extract_json(text: str) -> Any:
     """从模型输出中稳健地解析 JSON。"""
-    text = text.strip()
-    # 去掉可能的代码块围栏
-    text = re.sub(r"^```(?:json)?\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-    m = re.search(r"\[.*\]", text, re.DOTALL)
-    if m:
-        try:
-            return json.loads(m.group(0))
-        except json.JSONDecodeError:
-            pass
-    m = re.search(r"\{.*\}", text, re.DOTALL)
-    if m:
-        try:
-            return json.loads(m.group(0))
-        except json.JSONDecodeError:
-            pass
-    raise ValueError(f"无法解析模型输出为 JSON: {text[:200]!r}")
+    return parse_json_response(text, label="模型输出")
 
 
 class Translator:
@@ -55,8 +35,96 @@ class Translator:
         return resp.choices[0].message.content or ""
 
     def chat_json(self, messages: list[dict], temperature: float | None = None) -> Any:
-        content = self.chat(messages, temperature=temperature)
-        return _extract_json(content)
+        base_temperature = self.temperature if temperature is None else temperature
+        current_messages = messages
+        for attempt in range(2):
+            content = self.chat(
+                current_messages,
+                temperature=min(base_temperature, 0.1) if attempt else base_temperature,
+            )
+            try:
+                return _extract_json(content)
+            except ValueError as exc:
+                logger.warning("LLM JSON 解析失败，第 %d 次尝试：%s", attempt + 1, exc)
+                logger.debug("LLM JSON 原始响应：%r", content)
+                if attempt:
+                    raise
+                current_messages = [dict(message) for message in messages]
+                notice = (
+                    "\n\n上一次响应无法解析为 JSON。请重新输出完整、合法的紧凑 JSON，"
+                    "不得在键名、字符串、数字或类型单词中插入换行；"
+                    "文本中的反斜杠必须按 JSON 规则转义。"
+                )
+                last = current_messages[-1] if current_messages else None
+                if last and last.get("role") == "user" and isinstance(last.get("content"), str):
+                    last["content"] += notice
+                else:
+                    current_messages.append({"role": "user", "content": notice.strip()})
+
+    def _request_batch(
+        self,
+        chunk: list[dict],
+        prompt_fn,
+        ctx_by_id: dict[int, dict],
+    ) -> dict[int, str]:
+        ids = [e["id"] for e in chunk]
+        lo, hi = min(ids), max(ids)
+        focused = [ctx_by_id[k] for k in sorted(ctx_by_id) if lo - 3 <= k <= hi + 3]
+        user = prompt_fn(chunk, focused)
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是专业的字幕处理助手，只输出要求的 JSON。"
+                    "JSON 必须完整、紧凑且合法，不要在记号或字符串中插入未转义换行。"
+                ),
+            },
+            {"role": "user", "content": user},
+        ]
+        data = self.chat_json(messages)
+        if isinstance(data, dict):
+            data = data.get("items") or data.get("results") or [data]
+        if not isinstance(data, list):
+            raise ValueError("模型未返回 JSON 数组")
+        parsed: dict[int, str] = {}
+        for item in data:
+            if not isinstance(item, dict) or "id" not in item:
+                continue
+            try:
+                item_id = int(item["id"])
+            except (TypeError, ValueError):
+                continue
+            parsed[item_id] = str(item.get("text") or item.get("translation") or "")
+        missing = [item_id for item_id in ids if item_id not in parsed]
+        if missing:
+            raise ValueError(f"模型返回缺少条目: {missing}")
+        return parsed
+
+    def _request_batch_with_split(
+        self,
+        chunk: list[dict],
+        prompt_fn,
+        ctx_by_id: dict[int, dict],
+    ) -> dict[int, str]:
+        """解析失败时递归拆分批次，避免一个坏响应清空全部译文。"""
+        try:
+            return self._request_batch(chunk, prompt_fn, ctx_by_id)
+        except ValueError as exc:
+            if len(chunk) <= 1:
+                logger.error("单条 LLM 响应仍无法解析，跳过 id=%s：%s", chunk[0]["id"], exc)
+                return {}
+            mid = len(chunk) // 2
+            logger.warning(
+                "批次仍无法解析，拆分为 %d/%d 条后重试：%s",
+                mid,
+                len(chunk) - mid,
+                exc,
+            )
+            result = self._request_batch_with_split(chunk[:mid], prompt_fn, ctx_by_id)
+            result.update(
+                self._request_batch_with_split(chunk[mid:], prompt_fn, ctx_by_id)
+            )
+            return result
 
     def _batch(self, entries: list[dict], prompt_fn, context: list[dict]) -> dict[int, str]:
         """通用批量处理：按 batch_size 切分，返回 {id: text}。"""
@@ -71,27 +139,13 @@ class Translator:
                 (len(entries) + bs - 1) // bs,
                 len(chunk),
             )
-            # 为当前批次挑选窗口内的上下文，避免把整部片子都塞进每次请求
             ids = [e["id"] for e in chunk]
-            lo, hi = min(ids), max(ids)
-            focused = [ctx_by_id[k] for k in sorted(ctx_by_id) if lo - 3 <= k <= hi + 3]
-            user = prompt_fn(chunk, focused)
-            messages = [
-                {"role": "system", "content": "你是专业的字幕处理助手，只输出要求的 JSON。"},
-                {"role": "user", "content": user},
-            ]
             try:
-                data = self.chat_json(messages)
+                parsed = self._request_batch_with_split(chunk, prompt_fn, ctx_by_id)
             except Exception:
                 logger.exception("批量处理失败，批次条目 %s", ids)
                 raise
-            if isinstance(data, dict):
-                data = data.get("items") or data.get("results") or [data]
-            if not isinstance(data, list):
-                raise ValueError("模型未返回 JSON 数组")
-            for item in data:
-                if isinstance(item, dict) and "id" in item:
-                    result[int(item["id"])] = str(item.get("text") or item.get("translation") or "")
+            result.update(parsed)
             time.sleep(0.2)
         return result
 

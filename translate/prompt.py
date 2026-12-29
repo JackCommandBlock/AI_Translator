@@ -47,6 +47,7 @@ def translation_user_prompt(
     lines.append("")
     lines.append("要求：")
     lines.append("1. 只输出一个 JSON 数组，格式为 [{\"id\": 数字, \"text\": \"译文\"}]，按输入顺序，id 与输入完全一致。")
+    lines.append("JSON 必须紧凑合法，不要在键名、字符串、数字或类型单词中插入换行；字符串中的反斜杠必须正确转义。")
     lines.append("2. 只输出译文本身，不要解释，不要加引号包裹以外的内容，不要输出 ASS 特效标签。")
     lines.append(f"3. 文本中的特殊符号 {NL} 表示换行，请原样保留该符号，不要替换成其它字符。")
     lines.append("4. 保持人物称呼、专有名词、术语前后统一，结合上下文翻译。")
@@ -78,6 +79,7 @@ def correction_user_prompt(source_lang: str, entries: list[dict], context: list[
         f"以下是 OCR/ASR 自动识别出的{source_lang}字幕，可能存在错字、漏字或误识别。",
         "请在不改变原意的前提下修正为自然的原文。",
         f"只输出 JSON 数组 [{{\"id\": 数字, \"text\": \"修正后的原文\"}}]，id 与输入一致。",
+        "JSON 必须紧凑合法，不要在键名、字符串、数字或类型单词中插入换行；字符串中的反斜杠必须正确转义。",
         f"保留文本中的 {NL} 换行符号。不要解释。",
     ]
     if context:

@@ -40,6 +40,7 @@ _CACHE_META_VERSION = 2
 _STAGE_CACHE_FILES = {
     "full_frame_ocr": (
         "frame_ocr.json",
+        "frame_ocr.partial.json",
         "text_timeline.json",
         "matched.json",
         "positions.json",
@@ -58,10 +59,38 @@ _VIDEO_CACHE_DIRS = (
     "position_render",
     "position_tmp",
 )
+_OCR_PROGRESS_INTERVAL = 20
+_OCR_CACHE_SAVE_INTERVAL = 20
+_SCAN_CACHE_VERSION = 1
+_SCAN_META_FILENAME = ".scan_meta.json"
 
 
 def log(msg: str, *args) -> None:
     _PIPELINE_LOGGER.info(msg, *args)
+
+
+def _format_video_time(time_ms: int) -> str:
+    total_seconds = max(0, int(time_ms)) // 1000
+    hours, rem = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def _log_progress(label: str, current: int, total: int, time_ms: int | None = None) -> None:
+    """按固定间隔输出处理进度，避免长任务长时间没有日志。"""
+    if total <= 0:
+        return
+    if current != 1 and current != total and current % _OCR_PROGRESS_INTERVAL != 0:
+        return
+    percent = current * 100.0 / total
+    detail = f"，视频时间 {_format_video_time(time_ms)}" if time_ms is not None else ""
+    log("%s %d/%d（%.1f%%%s）", label, current, total, percent, detail)
+
+
+def _log_ocr_scan_progress(current: int, total: int, time_ms: int) -> None:
+    _log_progress("OCR 扫图进度", current, total, time_ms)
 
 
 def _read_json(path: Path):
@@ -70,7 +99,9 @@ def _read_json(path: Path):
 
 def _write_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(path)
 
 
 def _load_cache(path: Path, force: bool):
@@ -91,6 +122,166 @@ def _file_signature(path: str) -> dict:
         "size": st.st_size,
         "mtime_ns": st.st_mtime_ns,
     }
+
+
+def _scan_signature(cfg: Config, times: list[int], prefix: str) -> dict:
+    """扫图只依赖视频和采样时间，与 OCR 模型或翻译配置无关。"""
+    return {
+        "version": _SCAN_CACHE_VERSION,
+        "video": _file_signature(cfg.video_path),
+        "times_ms": list(times),
+        "prefix": prefix,
+    }
+
+
+def _clear_scan_frames(out_dir: Path, prefix: str) -> None:
+    for path in out_dir.glob(f"{prefix}_*.png"):
+        if path.is_file():
+            path.unlink()
+
+
+def _load_or_extract_frame_scan(
+    cfg: Config,
+    times: list[int],
+    out_dir: Path,
+    prefix: str,
+    label: str,
+) -> list[tuple[int, Path]]:
+    """复用有效扫图；未完成时只补抽缺失帧。"""
+    from video.frame_extract import extract_frames_at_times_map
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = out_dir / _SCAN_META_FILENAME
+    signature = _scan_signature(cfg, times, prefix)
+    pairs = [(ms, out_dir / f"{prefix}_{i:04d}.png") for i, ms in enumerate(times)]
+    existing = [path for _, path in pairs if path.exists() and path.stat().st_size > 0]
+    all_exist = len(existing) == len(pairs)
+    try:
+        meta = _read_json(meta_path) if meta_path.exists() else None
+    except (OSError, ValueError, json.JSONDecodeError):
+        _PIPELINE_LOGGER.warning("OCR 扫图签名损坏，将重新校验：%s", meta_path)
+        meta = None
+    cached_signature = meta.get("signature") if isinstance(meta, dict) else None
+
+    if not cfg.force_refresh:
+        if cached_signature == signature and all_exist:
+            log("复用 OCR 扫图缓存（%s）：%d/%d 帧", label, len(existing), len(pairs))
+            return pairs
+        if cached_signature == signature and existing:
+            log(
+                "复用未完成 OCR 扫图缓存（%s）：已有 %d/%d 帧，补抽剩余帧",
+                label,
+                len(existing),
+                len(pairs),
+            )
+            reuse_existing = True
+        elif (
+            meta is None
+            and all_exist
+            and signature["video"].get("exists")
+            and min(path.stat().st_mtime_ns for _, path in pairs)
+            >= int(signature["video"]["mtime_ns"])
+        ):
+            _write_json(
+                meta_path,
+                {"version": _SCAN_CACHE_VERSION, "signature": signature, "complete": True},
+            )
+            log("接管已有 OCR 扫图缓存（%s）：%d 帧", label, len(pairs))
+            return pairs
+        else:
+            reuse_existing = False
+    else:
+        reuse_existing = False
+
+    _clear_scan_frames(out_dir, prefix)
+    _write_json(
+        meta_path,
+        {"version": _SCAN_CACHE_VERSION, "signature": signature, "complete": False},
+    )
+    log("OCR 扫图开始（%s）：%d 帧", label, len(times))
+    result = extract_frames_at_times_map(
+        cfg.video_path,
+        times,
+        out_dir,
+        prefix=prefix,
+        progress_callback=_log_ocr_scan_progress,
+        reuse_existing=reuse_existing,
+    )
+    _write_json(
+        meta_path,
+        {"version": _SCAN_CACHE_VERSION, "signature": signature, "complete": True},
+    )
+    log("OCR 扫图完成（%s）：成功 %d/%d 帧", label, len(result), len(times))
+    return result
+
+
+def _frame_ocr_signature(cfg: Config, times: list[int], backend_name: str) -> dict:
+    """OCR 结果缓存签名；LLM 模型和温度变化不使已完成结果失效。"""
+    return {
+        "version": 1,
+        "video": _file_signature(cfg.video_path),
+        "times_ms": list(times),
+        "source_lang": cfg.source_lang,
+        "backend": backend_name,
+    }
+
+
+def _load_partial_frame_ocr(
+    partial_path: Path,
+    signature: dict,
+) -> dict[int, object]:
+    from ocr.scene_text import FrameOCR
+
+    if not partial_path.exists():
+        return {}
+    try:
+        data = _read_json(partial_path)
+    except (OSError, ValueError, json.JSONDecodeError):
+        _PIPELINE_LOGGER.warning("OCR 临时缓存损坏，将重新识别：%s", partial_path)
+        partial_path.unlink(missing_ok=True)
+        return {}
+    if not isinstance(data, dict) or data.get("signature") != signature:
+        partial_path.unlink(missing_ok=True)
+        return {}
+    results: dict[int, object] = {}
+    for item in data.get("frames") or []:
+        if not isinstance(item, dict):
+            continue
+        frame = FrameOCR.from_dict(item)
+        results[frame.time_ms] = frame
+    if results:
+        log("恢复全帧 OCR 临时缓存：已完成 %d 帧", len(results))
+    return results
+
+
+def _save_partial_frame_ocr(
+    partial_path: Path,
+    signature: dict,
+    times: list[int],
+    frames: dict[int, object],
+) -> None:
+    ordered = [frames[t].to_dict() for t in times if t in frames]
+    _write_json(
+        partial_path,
+        {
+            "version": 1,
+            "signature": signature,
+            "frames": ordered,
+        },
+    )
+
+
+def _finalize_frame_ocr_cache(
+    cache_path: Path,
+    partial_path: Path,
+    times: list[int],
+    frames: dict[int, object],
+) -> list[object]:
+    ordered = [frames[t] for t in times if t in frames]
+    _write_json(cache_path, [frame.to_dict() for frame in ordered])
+    partial_path.unlink(missing_ok=True)
+    return ordered
 
 
 def _cache_signatures(cfg: Config) -> dict:
@@ -276,11 +467,17 @@ def _extract_subtitle_crops(cfg: Config, ass, work: Path) -> dict[int, object]:
     """为每个事件抽取中点帧并裁剪字幕区域，返回 {event_id: BGR 图像}。"""
     import cv2
     from ocr.preprocess import crop_subtitle_region
-    from video.frame_extract import extract_frames_at_times
 
     frames_dir = work / "frames_mid"
     times = [ev.start_ms + ev.duration_ms // 2 for ev in ass.events]
-    paths = extract_frames_at_times(cfg.video_path, times, frames_dir, prefix="mid")
+    pairs = _load_or_extract_frame_scan(
+        cfg,
+        times,
+        frames_dir,
+        prefix="mid",
+        label="裁剪模式",
+    )
+    paths = [path for _, path in pairs]
     crops: dict[int, object] = {}
     for ev, fp in zip(ass.events, paths):
         img = cv2.imread(str(fp))
@@ -318,9 +515,19 @@ def _local_ocr(cfg: Config, ass, work: Path, backend_name: str) -> dict[int, dic
     from video.frame_extract import extract_frames_for_events
 
     backend = create_backend(backend_name, cfg)
-    frames = extract_frames_for_events(
-        cfg.video_path, ass.events, work / "frames", cfg.frames_per_event
+    log(
+        "OCR 扫图开始（事件裁剪）：%d 个事件，每事件 %d 帧",
+        len(ass.events),
+        cfg.frames_per_event,
     )
+    frames = extract_frames_for_events(
+        cfg.video_path,
+        ass.events,
+        work / "frames",
+        cfg.frames_per_event,
+        progress_callback=_log_ocr_scan_progress,
+    )
+    log("OCR 扫图完成（事件裁剪）：%d 个事件", len(frames))
     results: dict[int, dict] = {}
     total = len(ass.events)
     for i, ev in enumerate(ass.events, 1):
@@ -340,8 +547,7 @@ def _local_ocr(cfg: Config, ass, work: Path, backend_name: str) -> dict[int, dic
             }
         else:
             results[ev.id] = {"text": "", "confidence": None, "backend": backend_name}
-        if i % 20 == 0 or i == total:
-            log(f"OCR 进度 {i}/{total}")
+        _log_progress("OCR 识别进度", i, total, ev.start_ms)
     return results
 
 
@@ -462,20 +668,47 @@ def run_full_frame_ocr(cfg: Config, ass, work: Path, classifier=None):
     from ocr.recognizer import create_backend, get_available_backend
     from ocr.scene_text import FrameOCR, LocalSceneTextOCR, SceneTextOCR
     from translate.translator import build_client
-    from video.frame_extract import extract_frames_at_times_map
 
     cache_path = work / "frame_ocr.json"
+    partial_path = work / "frame_ocr.partial.json"
     cached = _load_cache(cache_path, cfg.force_refresh)
     if cached is not None:
         return [FrameOCR.from_dict(d) for d in cached]
 
     times = _sample_times_for_events(ass, cfg)
-    pairs = extract_frames_at_times_map(
-        cfg.video_path, times, work / "frames_full", prefix="full"
+    pairs = _load_or_extract_frame_scan(
+        cfg,
+        times,
+        work / "frames_full",
+        prefix="full",
+        label="全帧",
     )
 
     backend_name = get_available_backend(cfg)
     log(f"全帧 OCR 后端：{backend_name}（采样 {len(times)} 帧）")
+    signature = _frame_ocr_signature(cfg, times, backend_name)
+    if cfg.force_refresh:
+        partial_path.unlink(missing_ok=True)
+        partial_frames: dict[int, FrameOCR] = {}
+    else:
+        partial_frames = _load_partial_frame_ocr(partial_path, signature)
+    frames_by_time = {t: frame for t, frame in partial_frames.items() if t in times}
+    remaining = [item for item in pairs if item[0] not in frames_by_time]
+    total = len(pairs)
+    completed_before = len(frames_by_time)
+    if completed_before:
+        log(
+            "全帧 OCR 断点续跑：已完成 %d/%d 帧，剩余 %d 帧",
+            completed_before,
+            total,
+            len(remaining),
+        )
+    if not remaining:
+        result = _finalize_frame_ocr_cache(
+            cache_path, partial_path, times, frames_by_time
+        )
+        log("全帧 OCR 缓存恢复完成：%d/%d 帧", len(result), total)
+        return result
 
     if backend_name == "llm":
         engine = SceneTextOCR(
@@ -496,34 +729,55 @@ def run_full_frame_ocr(cfg: Config, ass, work: Path, classifier=None):
                 _PIPELINE_LOGGER.exception("帧 %sms OCR 失败：%s", t, exc)
                 return FrameOCR(time_ms=t, blocks=[])
 
-        frame_ocrs: list[FrameOCR] = []
-        total = len(pairs)
+        processed = 0
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            for i, result in enumerate(ex.map(recognize_one, pairs), 1):
-                if result is not None:
-                    frame_ocrs.append(result)
-                if i % 20 == 0 or i == total:
-                    log(f"全帧 OCR 进度 {i}/{total}")
+            for item, result in zip(remaining, ex.map(recognize_one, remaining)):
+                t = item[0]
+                frames_by_time[t] = result or FrameOCR(time_ms=t, blocks=[])
+                processed += 1
+                _log_progress(
+                    "全帧 OCR 识别进度",
+                    completed_before + processed,
+                    total,
+                    t,
+                )
+                if (
+                    processed % _OCR_CACHE_SAVE_INTERVAL == 0
+                    or processed == len(remaining)
+                ):
+                    _save_partial_frame_ocr(
+                        partial_path, signature, times, frames_by_time
+                    )
     else:
         engine = LocalSceneTextOCR(create_backend(backend_name, cfg), classifier=classifier)
-        frame_ocrs = []
-        total = len(pairs)
-        for i, (t, fp) in enumerate(pairs, 1):
+        for processed, (t, fp) in enumerate(remaining, 1):
             img = cv2.imread(str(fp))
             if img is None:
                 log(f"无法读取帧 {fp.name}，跳过")
-                continue
-            try:
-                blocks = engine.recognize(img)
-            except Exception as exc:
-                _PIPELINE_LOGGER.exception("帧 %sms OCR 失败：%s", t, exc)
+                frames_by_time[t] = FrameOCR(time_ms=t, blocks=[])
                 blocks = []
-            frame_ocrs.append(FrameOCR(time_ms=t, blocks=blocks))
-            if i % 20 == 0 or i == total:
-                log(f"全帧 OCR 进度 {i}/{total}")
+            else:
+                try:
+                    blocks = engine.recognize(img)
+                except Exception as exc:
+                    _PIPELINE_LOGGER.exception("帧 %sms OCR 失败：%s", t, exc)
+                    blocks = []
+            frames_by_time[t] = FrameOCR(time_ms=t, blocks=blocks)
+            _log_progress(
+                "全帧 OCR 识别进度",
+                completed_before + processed,
+                total,
+                t,
+            )
+            if (
+                processed % _OCR_CACHE_SAVE_INTERVAL == 0
+                or processed == len(remaining)
+            ):
+                _save_partial_frame_ocr(partial_path, signature, times, frames_by_time)
 
-    _write_json(cache_path, [f.to_dict() for f in frame_ocrs])
-    return frame_ocrs
+    result = _finalize_frame_ocr_cache(cache_path, partial_path, times, frames_by_time)
+    log("全帧 OCR 识别完成并写入缓存：%d/%d 帧", len(result), total)
+    return result
 
 
 def run_text_timeline(cfg: Config, frame_ocrs, work: Path):

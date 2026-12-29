@@ -36,7 +36,13 @@ pip install -r requirements.txt
 
 OCR 默认使用 `rapidocr_onnxruntime`（模型随包内置）。ASR 默认使用
 `faster-whisper`，首次运行会下载模型权重；模型大小由 `asr_model_size`
-控制。若 GPU 可用会优先使用 CUDA。
+控制。`asr_device="auto"` 时，faster-whisper 通过 CTranslate2 检测 NVIDIA
+显卡，优先使用 CUDA，无需安装 PyTorch。
+
+Windows 上如果日志提示找不到 `cublas64_12.dll`，可在运行项目的 Python
+环境中执行 `python -m pip install nvidia-cublas-cu12`。ASR 会自动加载该包
+中的 DLL，无需修改系统 PATH。查看“语音识别完成”日志可确认最终使用的设备。
+命中 `work/asr.json` 缓存时会跳过语音识别。
 
 ## 使用
 
@@ -92,6 +98,8 @@ glossary.json     术语表
 - `ocr.json` / `asr.json`：旧裁剪模式与语音识别缓存（`--refresh` 可重新生成）。
 - 缓存按 OCR、ASR、时间轨和匹配阶段独立失效；修改 LLM 模型、温度或 API
   配置不会清理已有缓存，需要重新识别时使用 `--refresh`。
+- `frames_full/.scan_meta.json` 记录扫图签名；配置变化或中断后可复用已有图片，
+  只补抽缺失帧。`frame_ocr.partial.json` 会定期保存 OCR 进度，并在下次启动时续跑。
 - `original.json` / `original_corrected.json`：判定与纠错后的原文。
 - `translated.json`：译文。
 - `quality_report.json` / `review.md`：质量报告与人工审核清单。

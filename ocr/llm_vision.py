@@ -60,7 +60,8 @@ class LLMVisionOCR:
 
     def ocr_batch(self, images: list[np.ndarray]) -> list[OCRResult]:
         results: list[OCRResult] = [OCRResult("", None, "llm") for _ in images]
-        for start in range(0, len(images), self.batch_size):
+        total_batches = (len(images) + self.batch_size - 1) // self.batch_size
+        for batch_index, start in enumerate(range(0, len(images), self.batch_size), 1):
             chunk = images[start : start + self.batch_size]
             stacked = _stack_images(chunk)
             b64 = _to_png_b64(stacked)
@@ -97,6 +98,15 @@ class LLMVisionOCR:
                             confidence=None,
                             backend="llm",
                         )
+            completed = min(start + len(chunk), len(images))
+            logger.info(
+                "LLM OCR 批次进度 %d/%d（事件 %d/%d，%.1f%%）",
+                batch_index,
+                total_batches,
+                completed,
+                len(images),
+                completed * 100.0 / max(1, len(images)),
+            )
         return results
 
     def ocr_full_frame(self, image: np.ndarray) -> list[TextBlock]:
