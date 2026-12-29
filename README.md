@@ -54,9 +54,9 @@ python -m unittest discover -s tests -v
 
 | 参数 | 默认值 | 作用 |
 |---|---:|---|
-| positioning_center_tolerance | 0.20 | 普通字幕中心距画面中线不超过画宽 20% 时优先居中。场景字和音效字最多吸附 5% |
-| positioning_x_tolerance | 0.05 | 同行稳定对白、旁白和注释在画宽 5% 内优先共用横坐标 |
-| positioning_row_tolerance | 0.05 | 画高 5% 内的稳定字幕行优先复用纵坐标 |
+| positioning_center_tolerance | 0.15 | 普通字幕中心距画面中线不超过画宽 15% 时优先居中。场景字和音效字最多吸附 5% |
+| positioning_x_tolerance | 0.01 | 同行稳定对白、旁白和注释在画宽 1% 内优先共用横坐标 |
+| positioning_row_tolerance | 0.01 | 画高 1% 内的稳定字幕行优先复用纵坐标 |
 
 定位时会检查共用坐标是否越界或碰撞。若定位对齐方式与最终 ASS 样式一致，只写入 `\pos`，存在差异时才添加 `\an`。已有人工定位默认保留。
 
