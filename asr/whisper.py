@@ -96,7 +96,8 @@ class ASREngine:
             self.model_size, self.device, compute_type,
         )
         self._model = WhisperModel(
-            self.model_size, device=self.device, compute_type=compute_type
+            self.model_size, device=self.device, compute_type=compute_type,
+            **({"local_files_only": True} if getattr(self.config, "enable_translate", True) is False else {}),
         )
 
     def _load_openai(self):

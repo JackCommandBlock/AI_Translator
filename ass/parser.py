@@ -1,7 +1,4 @@
-"""读取并解析 ASS 文件。
-
-原则：尽量以原始文本保存，仅在 Dialogue 的 Text 部分做修改。
-"""
+"""Preserve the physical line order and field spelling of UTF-8 ASS files."""
 from __future__ import annotations
 
 import re
@@ -49,6 +46,11 @@ class DialogueEvent:
     start_raw: str = ""
     end_raw: str = ""
 
+    line_index: int = -1
+    prefix: str = ""
+    columns: tuple = ()
+    values: tuple = ()
+
     @property
     def duration_ms(self) -> int:
         return max(0, self.end_ms - self.start_ms)
@@ -61,79 +63,54 @@ class AssFile:
     events_format_line: str = ""
     events: list[DialogueEvent] = field(default_factory=list)
     source_path: Path | None = None
+    lines: list[str] = field(default_factory=list)
+    bom: bool = False
+    play_res: tuple = (384, 288)
+
+
+DEFAULT_COLUMNS = "layer,start,end,style,name,marginl,marginr,marginv,effect,text".split(",")
 
 
 def parse_ass(path: str | Path) -> AssFile:
-    """读取 ASS 文件，返回结构化的 AssFile。"""
     path = Path(path)
-    lines = path.read_text(encoding="utf-8-sig").splitlines()
-
-    ass = AssFile(source_path=path)
-    in_events = False
-    event_idx = 0
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.lower().startswith("[events]"):
-            in_events = True
-            ass.header_lines.append(line)
-            continue
-        if in_events:
-            if stripped.startswith("Format:"):
+    raw = path.read_bytes()
+    ass = AssFile(source_path=path, bom=raw.startswith(b"\xef\xbb\xbf"))
+    ass.lines = raw.decode("utf-8-sig").splitlines(keepends=True)
+    section, columns, res = "", DEFAULT_COLUMNS, {}
+    for index, physical in enumerate(ass.lines):
+        line = physical.rstrip("\r\n")
+        key = line.strip().lower()
+        if key.startswith("[") and key.endswith("]"):
+            section = key
+        if section == "[script info]" and key.startswith(("playresx:", "playresy:")):
+            name, value = key.split(":", 1)
+            res[name] = int(value)
+        if section == "[events]":
+            if key.startswith("format:"):
                 ass.events_format_line = line
-                ass.header_lines.append(line)
+                columns = [c.strip() for c in key.split(":", 1)[1].split(",")]
+            elif key.startswith("dialogue:"):
+                ass.events.append(_parse_dialogue(line, len(ass.events), columns, index))
                 continue
-            if stripped.startswith("Dialogue:"):
-                ev = _parse_dialogue(line, event_idx)
-                ass.events.append(ev)
-                event_idx += 1
-                continue
-            # Events 区内其它行（注释、空行等）保留在 header
-            if stripped == "" or stripped.startswith(";"):
-                ass.header_lines.append(line)
-                continue
-            # 未知行也保留，避免丢内容
-            ass.header_lines.append(line)
-            continue
         ass.header_lines.append(line)
-
+    x, y = res.get("playresx"), res.get("playresy")
+    ass.play_res = (x or round((y or 288)*4/3), y or round((x or 384)*3/4))
     return ass
 
 
-def _parse_dialogue(line: str, idx: int) -> DialogueEvent:
-    """解析单行 Dialogue。
-
-    Text 中可能含逗号，因此按前 9 个逗号切分；raw_prefix 保留原始字节级前缀，
-    保证写回时除 Text 外的部分与原文件完全一致。
-    """
-    # 定位第 9 个逗号（即 Text 字段前的分隔符）
-    comma_pos = -1
-    for _ in range(9):
-        comma_pos = line.find(",", comma_pos + 1)
-        if comma_pos == -1:
-            break
-    if comma_pos == -1:
-        raise ValueError(f"Dialogue 字段不足: {line!r}")
-    raw_prefix = line[: comma_pos + 1]
-    text = line[comma_pos + 1 :]
-    head = line[:comma_pos]
-    fields = [p.strip() for p in head.split(",")]
-    layer, start_raw, end_raw, style, name, ml, mr, mv, effect = fields
-    if layer.lower().startswith("dialogue:"):
-        layer = layer[len("dialogue:") :].strip()
+def _parse_dialogue(line, idx, columns=DEFAULT_COLUMNS, index=-1):
+    prefix = re.match(r"(?i)\s*dialogue:\s*", line).group()
+    i = columns.index("text")
+    vals = line[len(prefix):].split(",", i)
+    vals = vals[:-1] + vals[-1].rsplit(",", len(columns)-i-1)
+    if len(vals) != len(columns):
+        raise ValueError(f"Dialogue 字段不足，第 {index+1} 行")
+    fields = dict(zip(columns, (v.strip() for v in vals)))
+    start, end = fields["start"], fields["end"]
     return DialogueEvent(
-        id=idx,
-        start_ms=parse_time(start_raw),
-        end_ms=parse_time(end_raw),
-        layer=layer,
-        style=style,
-        name=name,
-        margin_l=ml,
-        margin_r=mr,
-        margin_v=mv,
-        effect=effect,
-        text=text,
-        raw_prefix=raw_prefix,
-        start_raw=start_raw,
-        end_raw=end_raw,
+        idx, parse_time(start), parse_time(end), fields.get("layer", "0"), fields["style"],
+        fields.get("name", fields.get("actor", "")), fields.get("marginl", "0"),
+        fields.get("marginr", "0"), fields.get("marginv", "0"), fields.get("effect", ""),
+        vals[i], prefix + ",".join(vals[:i]) + ("," if i else ""), start, end,
+        index, prefix, tuple(columns), tuple(vals),
     )

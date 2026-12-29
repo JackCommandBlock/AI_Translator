@@ -1,9 +1,4 @@
-"""解析 [V4+ Styles] 段，把每个事件的 Style 映射为可比较的视觉预期。
-
-ASS 文件里的 Style 定义（主色、描边色、粗体、对齐、字号等）是「事件侧样式指纹」，
-配合画面侧 OCR 提取的实测外观一起做样式相似度，能在时间完全重叠时把字幕正确对应
-到各自的事件。
-"""
+"""Preserve raw V4+ style fields alongside typed color and layout values."""
 from __future__ import annotations
 
 import re
@@ -11,7 +6,7 @@ from dataclasses import dataclass
 
 
 _COLOR_RE = re.compile(
-    r"&H([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})"
+    r"(?i)&H([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})"
 )
 
 
@@ -60,29 +55,53 @@ class AssStyle:
     margin_l: int = 10
     margin_r: int = 10
     margin_v: int = 10
+    alpha: int = 0
+    scale_x: float = 100
+    scale_y: float = 100
+    spacing: float = 0
+    angle: float = 0
+    columns: tuple = ()
+    values: tuple = ()
+    prefix: str = ""
+    line_index: int = -1
+
+    def clone(self, name, rgb):
+        vals = list(self.values)
+        primary = self.columns.index("primarycolour")
+        old = vals[primary]
+        if not _COLOR_RE.fullmatch(old.strip()):
+            raise ValueError("模板主色必须为 &HAABBGGRR")
+        vals[primary] = re.sub(r"(?i)(?<=&H..)[a-f0-9]{6}", "%02X%02X%02X" % tuple(rgb[::-1]), old)
+        i = self.columns.index("name")
+        vals[i] = vals[i].replace(self.name, name, 1)
+        return self.prefix + ",".join(vals)
 
 
 def parse_styles(ass) -> dict[str, AssStyle]:
     styles: dict[str, AssStyle] = {}
     in_styles = False
     fmt: dict[str, int] = {}
-    for line in ass.header_lines:          # header_lines 已含 [V4+ Styles] 段
+    for index, line in enumerate(ass.lines):
         s = line.strip()
         low = s.lower()
-        if low.startswith("[v4"):
+        if low == "[v4+ styles]":
             in_styles = True
             fmt.clear()
             continue
         if not in_styles:
             continue
         if low.startswith("["):
-            break
+            in_styles = False
+            continue
         if low.startswith("format:"):
             cols = [c.strip() for c in s.split(":", 1)[1].split(",")]
             fmt = {c.lower(): i for i, c in enumerate(cols)}
             continue
         if low.startswith("style:"):
-            vals = [c.strip() for c in s.split(":", 1)[1].split(",")]
+            raw = line.rstrip("\r\n")
+            prefix = re.match(r"(?i)\s*style:\s*", raw).group()
+            fields = raw[len(prefix):].split(",")
+            vals = [v.strip() for v in fields]
 
             def get(name, default=""):
                 i = fmt.get(name.lower())
@@ -92,10 +111,13 @@ def parse_styles(ass) -> dict[str, AssStyle]:
             if not name:
                 continue
             styles[name] = AssStyle(
-                name=name,
+                name=name, prefix=prefix, line_index=index, columns=tuple(fmt), values=tuple(fields),
+                scale_x=_f(get("ScaleX"), 100), scale_y=_f(get("ScaleY"), 100),
+                spacing=_f(get("Spacing"), 0), angle=_f(get("Angle"), 0),
                 fontname=get("Fontname"),
                 fontsize=_f(get("Fontsize"), 20.0),
                 primary=parse_ass_color(get("PrimaryColour")),
+                alpha=int(get("PrimaryColour")[2:4], 16) if _COLOR_RE.fullmatch(get("PrimaryColour")) else 0,
                 secondary=parse_ass_color(get("SecondaryColour")),
                 outline=parse_ass_color(get("OutlineColour")),
                 back=parse_ass_color(get("BackColour")),

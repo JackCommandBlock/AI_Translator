@@ -41,7 +41,7 @@ def tokenize(text: str) -> list[Token]:
             tokens.append(Token("newline", "\\h"))
             pos += 2
             continue
-        j = pos
+        j = pos + 1
         while j < len(text):
             if text[j] == "{":
                 break
@@ -62,32 +62,6 @@ def extract_translatable(tokens: list[Token]) -> str:
         elif t.kind == "newline":
             parts.append(NEWLINE_TOKEN)
     return "".join(parts)
-
-
-def recompose(tokens: list[Token], translated: str) -> str:
-    """把翻译结果按 token 结构拼回 ASS Text。
-
-    翻译文本按换行占位符拆成若干行，逐行填回该行第一个 text token；
-    tag 与换行 token 原样保留。同一行中因内联标签被拆开的多个 text
-    token 会合并到第一个 text token（内联位置略有损失，但标签不丢失）。
-    """
-    lines = translated.split(NEWLINE_TOKEN)
-    out: list[str] = []
-    line_idx = 0
-    text_emitted = False
-    for t in tokens:
-        if t.kind == "tag":
-            out.append(t.value)
-        elif t.kind == "newline":
-            out.append(t.value)
-            line_idx += 1
-            text_emitted = False
-        else:
-            if not text_emitted:
-                out.append(lines[line_idx] if line_idx < len(lines) else "")
-                text_emitted = True
-            # 同一行后续的 text token 已合并到第一个 text token，跳过
-    return "".join(out)
 
 
 def has_tags(text: str) -> bool:

@@ -1,313 +1,116 @@
-"""文本时间线与事件匹配。
-
-把每个采样时刻识别到的文本按内容聚成文本轨道（TextTrack），记录其出现的时间点
-（存在区间）；再用时间覆盖 + ASR 相似度 + 样式相似度把文本轨道一对一分配给各个
-ASS 事件。样式是时间完全重叠时的主要判别信号，位置/对齐只作弱信号。
-"""
-from __future__ import annotations
-
-from collections import Counter
-from dataclasses import dataclass, field
-from difflib import SequenceMatcher
+"""Global assignment with constraints on both events and constituent observations."""
+from collections import defaultdict
+from dataclasses import asdict, dataclass
 
 import numpy as np
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import csc_matrix
 
-from ocr.style_features import VisualStyle
-
-VALID_TYPES = ("dialogue", "title", "note", "sign", "lyrics", "unknown")
+from color.multiframe import delta, fuse
+from .postprocess import combinations_for, consolidate, hint, similarity
 
 
 @dataclass
-class TextTrack:
-    key: int
+class EventMatch:
+    event_id: int
+    track_ids: list
+    observation_ids: list
+    scores: dict
+    ambiguity: str
     text: str
-    type: str
-    presence: list[int] = field(default_factory=list)  # 该文本出现的采样时刻（ms）
-    confidence: float | None = None
-    style: object | None = None  # VisualStyle
-
-    @property
-    def span(self) -> tuple[int, int]:
-        return (min(self.presence), max(self.presence))
-
-    def to_dict(self) -> dict:
-        return {
-            "key": self.key,
-            "text": self.text,
-            "type": self.type,
-            "presence": list(self.presence),
-            "confidence": self.confidence,
-            "style": self.style.to_dict() if self.style else None,
-        }
-
-    @classmethod
-    def from_dict(cls, d: dict) -> "TextTrack":
-        return cls(
-            key=int(d.get("key")),
-            text=str(d.get("text") or ""),
-            type=str(d.get("type") or "unknown"),
-            presence=[int(x) for x in (d.get("presence") or [])],
-            confidence=_to_conf(d.get("confidence")),
-            style=VisualStyle.from_dict(d.get("style")),
-        )
+    confidence: float | None
+    content_type: str
+    color: dict
 
 
-def _to_conf(value) -> float | None:
-    if value is None:
+def _candidate(e, t, obs, speech, style):
+    ids = [i for i in t["observation_ids"] if e.start_ms <= obs[i]["time_ms"] < e.end_ms]
+    if not ids:
         return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def normalize_text(text: str) -> str:
-    return "".join(str(text).split()).lower()
-
-
-def text_similarity(a: str, b: str) -> float:
-    a = normalize_text(a)
-    b = normalize_text(b)
-    if not a and not b:
-        return 1.0
-    if not a or not b:
-        return 0.0
-    return SequenceMatcher(None, a, b).ratio()
-
-
-def overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> int:
-    return max(0, min(a_end, b_end) - max(a_start, b_start))
-
-
-def _touches(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
-    """两个区间是否相交（含端点，单点样本也算命中）。"""
-    return a_start <= b_end and a_end >= b_start
-
-
-def build_text_timeline(
-    frame_ocrs,
-    gap_ms: int = 1500,
-    similarity_threshold: float = 0.8,
-) -> list[TextTrack]:
-    """把逐帧 OCR 结果按内容聚成文本轨道。
-
-    - 按归一化文本聚类；
-    - 同一文本若出现时间间隔超过 gap_ms，则拆成多条轨道；
-    - 相近文本（编辑距离很小）做模糊合并。
-    """
-    observations: list[tuple[int, str, str, float | None, object]] = []
-    for fo in frame_ocrs:
-        for b in fo.blocks:
-            text = (b.text or "").strip()
-            if not text:
-                continue
-            observations.append(
-                (
-                    int(fo.time_ms),
-                    text,
-                    getattr(b, "type", "unknown") or "unknown",
-                    getattr(b, "confidence", None),
-                    getattr(b, "style", None),
-                )
-            )
-    observations.sort(key=lambda o: o[0])
-
-    buckets: list[dict] = []
-    for time_ms, text, typ, conf, style in observations:
-        best: dict | None = None
-        best_sim = 0.0
-        for tr in buckets:
-            if time_ms - tr["last_time"] > gap_ms:
-                continue
-            sim = max(text_similarity(text, t) for t in tr["texts"])
-            if sim > best_sim:
-                best_sim = sim
-                best = tr
-        if best is not None and best_sim >= similarity_threshold:
-            best["texts"].append(text)
-            best["types"].append(typ)
-            best["presence"].append(time_ms)
-            if conf is not None:
-                best["confs"].append(conf)
-            if style is not None:
-                best["styles"].append(style)
-            best["last_time"] = time_ms
-        else:
-            buckets.append(
-                {
-                    "texts": [text],
-                    "types": [typ],
-                    "presence": [time_ms],
-                    "confs": [conf] if conf is not None else [],
-                    "styles": [style] if style is not None else [],
-                    "last_time": time_ms,
-                }
-            )
-
-    tracks: list[TextTrack] = []
-    for i, tr in enumerate(buckets):
-        tracks.append(
-            TextTrack(
-                key=i,
-                text=_representative_text(tr["texts"]),
-                type=_representative_type(tr["types"]),
-                presence=sorted(tr["presence"]),
-                confidence=(sum(tr["confs"]) / len(tr["confs"])) if tr["confs"] else None,
-                style=_representative_style(tr["styles"]),
-            )
-        )
-    return tracks
-
-
-def _representative_text(texts: list[str]) -> str:
-    target = Counter(normalize_text(t) for t in texts).most_common(1)[0][0]
-    for t in texts:
-        if normalize_text(t) == target:
-            return t
-    return texts[0]
-
-
-def _representative_type(types: list[str]) -> str:
-    known = [t for t in types if t and t != "unknown"]
-    if known:
-        return Counter(known).most_common(1)[0][0]
-    return "unknown"
-
-
-def _representative_style(styles):
-    # 只有提取到文字主色才算「有样式信号」；空 VisualStyle（例如 LLM 未返回 box）
-    # 不参与聚合，避免在 original.json 里留下全 None 的假样式。
-    valid = [s for s in styles if s is not None and s.text_color is not None]
-    if not valid:
-        return None
-    tc = [s.text_color for s in valid if s.text_color]
-    oc = [s.outline_color for s in valid if s.outline_color]
-    bd = [s.bold for s in valid if s.bold is not None]
-    rg = [s.region for s in valid if s.region is not None]
-
-    def mean_color(cs):
-        if not cs:
+    times = [obs[i]["time_ms"] for i in ids]
+    duration = max(1, e.duration_ms)
+    coverage = (max(times)-min(times))/duration
+    center = abs((min(times)+max(times))-(e.start_ms+e.end_ms))/duration
+    visual = t["visual_type"]
+    kind, expected = t["content_type"], hint(e)
+    verbal = expected in ("dialogue", "narration")
+    spoken = similarity(speech, t["text"].replace(r"\N", ""))
+    x, y, r, b = t["bbox"]
+    if verbal and spoken < .35 and not t.get("punctuation"):
+        if b < .68 and len(t["text"]) == 1 and r-x < .15:
             return None
-        return tuple(int(round(v)) for v in np.mean(np.array(cs, float), axis=0))
+        if t["text"].strip("0〇○∞") == "" and (r-x) < 1.15*(b-y):
+            return None
+    if verbal and b < .65 and duration > 900 and coverage < .15 and center > .72 and spoken < .3:
+        return None
+    if verbal and b < .60 and b-y < .065 and r-x < .2 and spoken < .4:
+        return None
+    if verbal and visual in ("label", "scene", "vertical", "effect") and spoken < .45:
+        return None
+    weak_single = len(t["text"]) == 1 and (t["confidence"] or 0) < .55
+    if verbal and not t.get("punctuation") and (b-y < .036 or weak_single) and spoken < .4:
+        return None
+    if verbal and speech and spoken < .15 and visual != "subtitle" and b < .65:
+        return None
+    # Restrict even color evidence to the event, including both lines of a group.
+    eligible = [i for i in t["representatives"] if i in ids]
+    best = sorted(eligible or ids, key=lambda i: -obs[i]["sharpness"])[:5]
+    color = fuse([obs[i]["color"] for i in best])
+    affinity = 0
+    if style and color["rgb"] and color["confidence"] >= .6:
+        affinity = max(0, 1-delta(style.primary, color["rgb"])/25)
+    target_y = (1-(style.alignment-1)//3*.5) if style else .9
+    scores = dict(time=.32*coverage+.15*(1-center), speech=.34*spoken,
+                  position=.13*(1-abs((y+b)/2-target_y)), style=.08*affinity,
+                  category=.22*int(expected == kind), recognition=.12*(t["confidence"] or 0),
+                  multiline=t.get("multiline", 0))
+    if verbal and visual == "subtitle":
+        scores["position"] += .10
+    if expected not in ("unknown", "dialogue"):
+        kind = expected
+    if sum(scores.values()) < (.42 if verbal else .23):
+        return None
+    return EventMatch(e.id, t["members"], ids, scores, "", t["text"], t["confidence"], kind, color)
 
-    return VisualStyle(
-        text_color=mean_color(tc),
-        outline_color=mean_color(oc),
-        bold=(sum(bd) / len(bd)) if bd else None,
-        region=(
-            (sum(r[0] for r in rg) / len(rg), sum(r[1] for r in rg) / len(rg))
-            if rg
-            else None
-        ),
-        font_height=max((s.font_height or 0) for s in valid) or None,
-    )
 
-
-def _asr_text(a) -> str:
-    if a is None:
-        return ""
-    if isinstance(a, dict):
-        return (a.get("text") or "").strip()
-    return (getattr(a, "text", "") or "").strip()
-
-
-def match_events_to_tracks(events, tracks, asr_by_event, cfg, styles=None) -> dict[int, int]:
-    """用「时间覆盖 + ASR 相似度 + 样式相似度」把文本轨道一对一分配给事件。
-
-    把逐事件贪心换成候选边打分 + 二分图最大收益分配，样式是时间完全重叠时的关键
-    判别信号；位置/对齐只作弱信号。styles 为 {event_id: AssStyle}，缺省等价于关闭
-    样式信号。
-    """
-    from ocr.style_features import style_similarity
-
-    styles = styles or {}
-    threshold = float(getattr(cfg, "asr_similarity_threshold", 0.6))
-    style_w = float(getattr(cfg, "style_match_weight", 0.8))
-    style_min = float(getattr(cfg, "style_similarity_min", 0.35))
-    use_style = bool(getattr(cfg, "use_style_match", True))
-
-    n, m = len(events), len(tracks)
-    cost = [[0.0] * m for _ in range(n)]
-    for i, ev in enumerate(events):
-        window = (ev.start_ms, ev.end_ms)
-        asr = _asr_text(asr_by_event.get(ev.id))
-        st = styles.get(ev.id)
-        for j, t in enumerate(tracks):
-            if not _touches(t.span[0], t.span[1], window[0], window[1]):
+def match_events_to_tracks(events, tracks, obs, asr, cfg, styles):
+    lines = consolidate(tracks, events, obs)
+    owner = {i: t["track_id"] for t in tracks for i in t["observation_ids"]}
+    options, resources = [], defaultdict(list)
+    for e in events:
+        speech = asr.get(e.id, {}).get("text", "")
+        active = []
+        for t in lines:
+            if e.start_ms > t["end_ms"] or t["start_ms"] >= e.end_ms:
                 continue
-            s = overlap(t.span[0], t.span[1], window[0], window[1]) / max(
-                1, ev.duration_ms
-            )
-            if t.span[0] >= ev.start_ms and t.span[1] <= ev.end_ms:
-                s += 0.5
-            if asr and text_similarity(t.text, asr) >= threshold:
-                s += 1.0
-            if use_style and st is not None and t.style is not None:
-                sim = style_similarity(t.style, st, cfg)
-                if sim >= style_min:
-                    s += style_w * sim
-            cost[i][j] = s
-
-    assign = _assign_max(cost)
-    return {events[i].id: tracks[j].key for i, j in assign.items()}
-
-
-def _assign_max(cost):
-    """收益最大化的一对一分配。
-
-    优先用 scipy 的 linear_sum_assignment 求全局最优（无新依赖时不会引入 scipy），
-    不可用时退化为按得分贪心。
-    """
-    n, m = len(cost), len(cost[0]) if cost else 0
-    if n == 0 or m == 0:
+            ids = [i for i in t["observation_ids"] if e.start_ms <= obs[i]["time_ms"] < e.end_ms]
+            if ids:
+                members = sorted({owner[i] for i in ids})
+                active.append(dict(t, observation_ids=ids, members=members))
+        if cfg.enable_multiline:
+            active += list(combinations_for(active, obs, speech))
+        for line in active:
+            match = _candidate(e, line, obs, speech, styles.get(e.style))
+            if match is None:
+                continue
+            resources["event", e.id].append(len(options))
+            for i in line["observation_ids"]:
+                resources["obs", i].append(len(options))
+            options.append(match)
+    if not options:
         return {}
-    size = max(n, m)
-    M = [[0.0] * size for _ in range(size)]
-    for i in range(size):
-        for j in range(size):
-            M[i][j] = -(cost[i][j] if i < n and j < m else 0.0)
-    try:
-        from scipy.optimize import linear_sum_assignment
-
-        ri, ci = linear_sum_assignment(np.array(M, float))
-        return {
-            int(i): int(j)
-            for i, j in zip(ri, ci)
-            if i < n and j < m and cost[i][j] > 1e-6
-        }
-    except Exception:
-        edges = sorted(
-            (
-                (cost[i][j], i, j)
-                for i in range(n)
-                for j in range(m)
-                if cost[i][j] > 1e-6
-            ),
-            reverse=True,
-        )
-        used_i, used_j, res = set(), set(), {}
-        for _, i, j in edges:
-            if i in used_i or j in used_j:
-                continue
-            res[i] = j
-            used_i.add(i)
-            used_j.add(j)
-        return res
-
-
-def infer_type(block_type, text, asr_text, cfg, content_classifier=None) -> str:
-    """类型推断优先级：语音命中 > 视觉模型判定类型 > 纯文本分类。"""
-    threshold = float(getattr(cfg, "asr_similarity_threshold", 0.6))
-    if asr_text and text_similarity(text, asr_text) >= threshold:
-        return "dialogue"
-    if block_type and block_type != "unknown":
-        return block_type
-    if content_classifier is not None:
-        try:
-            types = content_classifier.classify([text])
-            if types and types[0] and types[0] != "unknown":
-                return types[0]
-        except Exception:
-            pass
-    return "unknown"
-
+    # An event chooses at most one candidate. Groups consume every member's observations.
+    rows, cols = zip(*((r, c) for r, indices in enumerate(resources.values()) for c in indices))
+    matrix = csc_matrix((np.ones(len(rows)), (rows, cols)), shape=(len(resources), len(options)))
+    scores = np.array([sum(m.scores.values()) for m in options])
+    result = milp(-scores, integrality=1, bounds=Bounds(0, 1),
+                  constraints=LinearConstraint(matrix, 0, 1))
+    if not result.success:
+        raise RuntimeError(result.message)
+    matches = {}
+    for j in np.flatnonzero(result.x > .5):
+        m = options[j]
+        if any(k != j and scores[k] >= scores[j]-.035 for k in resources["event", m.event_id]):
+            m.ambiguity = "候选得分接近或轨道冲突"
+        matches[m.event_id] = asdict(m)
+    return matches

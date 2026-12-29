@@ -1,35 +1,30 @@
-"""把翻译结果组合为最终 ASS 文本。"""
-from __future__ import annotations
+"""Keep manual overrides separate from generated text and position tags."""
+import re
 
-from ass.tags import tokenize, extract_translatable, recompose
+from ass.tags import tokenize, extract_translatable, NEWLINE_TOKEN
 
 
-def finalize_text(original_ass_text: str, translated_text: str) -> str:
-    """将译文与原始 ASS 标签结构重新组合。"""
-    if not original_ass_text:
-        return translated_text
+def finalize_text(original_ass_text, translated_text):
+    if not translated_text:
+        return original_ass_text
+    text = re.sub(r"[\r\n]+", lambda _: r"\N", translated_text)
+    text = text.replace("{", "｛").replace("}", "｝").replace(NEWLINE_TOKEN, r"\N")
     tokens = tokenize(original_ass_text)
-    translatable = extract_translatable(tokens)
-    if translatable.strip():
-        # 原文 ASS 自带正文：按 token 结构替换
-        return recompose(tokens, translated_text)
-    # 原文 ASS 只有标签 / 换行：保留标签，把译文插入标签之后
-    leading = []
-    trailing = []
-    for t in tokens:
-        if t.kind == "tag":
-            leading.append(t.value)
-        elif t.kind == "newline":
-            trailing.append(t.value)
-    return "".join(leading) + translated_text + "".join(trailing)
-
-
-def export(ass, translations: dict[int, str], output_path: str) -> None:
-    """将翻译结果写回 ASS。"""
-    from ass.writer import write_ass
-    final = {}
-    for ev in ass.events:
-        translated = translations.get(ev.id, "")
-        final[ev.id] = finalize_text(ev.text, translated)
-    write_ass(ass, output_path, texts=final)
-
+    if not extract_translatable(tokens).strip(NEWLINE_TOKEN + " "):
+        return original_ass_text + text
+    # Preserve each manual override at the corresponding relative character boundary.
+    length = sum(len(t.value) for t in tokens if t.kind == "text")
+    if not length:
+        return original_ass_text + text
+    if any(t.kind == "newline" for t in tokens):
+        text = re.sub(r"\\[Nnh]", "", text)
+    out, consumed, start = [], 0, 0
+    for token in tokens:
+        if token.kind == "text":
+            consumed += len(token.value)
+            end = round(consumed * len(text) / length)
+            out.append(text[start:end])
+            start = end
+        else:
+            out.append(token.value)
+    return "".join(out)

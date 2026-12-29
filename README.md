@@ -1,110 +1,77 @@
 # AI 字幕翻译流水线
 
-从「原始视频 + 预处理 ASS（只有时间轴/样式，无正文）」生成成品字幕
-`translated.ass`。ASS 是时间轴与排版的权威来源，OCR 与 ASR 负责提取原文，
-大模型负责纠错与翻译，最终只替换 Dialogue 的 Text。
+输入原始视频和 UTF-8 ASS。输出独立的 `translated.ass`，保留事件顺序、时间轴、注释、原样式行和人工标签。默认本地检测、识别、取色和定位。在线模式继续使用 OpenAI 兼容服务完成原文冲突消解、上下文纠错、术语表翻译和压缩。
 
-## 功能
+## 安装与模型准备
 
-- 解析 ASS，保留 Script Info / Styles / Format / 特效标签与时间轴。
-- OCR：默认全帧多文本识别，把画面中所有文字按内容类型（对白/标题/说明/招牌/歌词）
-  拆成文本轨道，再用时间覆盖与 ASR 相似度匹配回事件；兼容旧的底部裁剪模式
-  （`ocr_mode="crop"`）。
-- ASR：整段视频语音识别，按词级时间戳对齐回每个 ASS 事件。
-- 原文判定：OCR 优先，OCR 失败用 ASR，两者冲突交给大模型裁决。
-- 原文纠错：大模型结合上下文修正 OCR/ASR 错字。
-- 术语表：保证专有名词与称呼统一。
-- 批量上下文翻译：一次翻译多条，返回结构化 JSON，再按 Event ID 写回。
-- ASS 特效标签与 `\N` 换行保留。
-- 译文长度检查与自动压缩。
-- 字幕定位（可选）：根据原字幕包围盒生成候选位置，用 ffmpeg 模拟摆放后交多模态
-  大模型评分，选择最优 `\pos` 写回译文。
-- 自动质量检查 + 人工审核清单 `work/review.md`。
-- 统一日志：记录流水线运行步骤、大模型网络请求（模型 / 消息数 / 耗时 / token
-  用量）、ffmpeg/ASR 子流程以及异常堆栈，同时输出到控制台与 `logs/pipeline.log`。
-
-## 环境
-
-- Python 3.11+
-- ffmpeg / ffprobe（需在 PATH 中）
-
-安装依赖：
+使用 Python 3.11+，将 FFmpeg 和 ffprobe 加入 PATH。在项目根目录执行以下命令。首次准备模型需要联网，推理过程不会自动下载 OCR 权重。
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+python -m ocr.prepare
+python -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')"
 ```
 
-OCR 默认使用 `rapidocr_onnxruntime`（模型随包内置）。ASR 默认使用
-`faster-whisper`，首次运行会下载模型权重；模型大小由 `asr_model_size`
-控制。`asr_device="auto"` 时，faster-whisper 通过 CTranslate2 检测 NVIDIA
-显卡，优先使用 CUDA，无需安装 PyTorch。
+默认目录为 `models/ocr/`。准备脚本按 SHA256 验证文件，遇到同名不同内容时停止。可通过 `--dir` 另选目录，通过 `--no-backup` 跳过备用模型。离线机器可复制准备好的权重，并将 `asr_model_size` 指向本地 faster-whisper 模型目录，或用 `--no-asr` 关闭语音识别。
 
-Windows 上如果日志提示找不到 `cublas64_12.dll`，可在运行项目的 Python
-环境中执行 `python -m pip install nvidia-cublas-cu12`。ASR 会自动加载该包
-中的 DLL，无需修改系统 PATH。查看“语音识别完成”日志可确认最终使用的设备。
-命中 `work/asr.json` 缓存时会跳过语音识别。
+| 文件 | 来源和用途 |
+|---|---|
+| det.onnx | [PP-OCRv4 DB 检测](https://huggingface.co/SWHL/RapidOCR/blob/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx)，BGR，按通道均值与标准差归一化 |
+| rec.onnx | [PP-OCRv5 mobile](https://huggingface.co/pitapo/rapidocr/blob/main/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile_infer.onnx)，主识别 |
+| backup.onnx | [PP-OCRv5 server](https://huggingface.co/pitapo/rapidocr/blob/main/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_server_infer.onnx)，低分或异常时复核 |
 
-## 使用
+以上 ONNX 来源标注 Apache-2.0。两个识别权重均支持日文，实测输入为动态批次、3 通道 BGR、高 48、动态宽，归一化至 [-1,1]。CTC 共 18,385 类，首类为 blank，内置 18,383 个字符，末类为空格。替换兼容模型时可提供同名 UTF-8 .txt 字典，每行一字符，排除 blank 和末尾空格。字典长度、顺序必须与权重一致。模型路径和校验值见 [ocr/prepare.py](ocr/prepare.py)。
+
+默认安装 CPU 版 ONNX Runtime。需要加速时在独立环境中用 `onnxruntime-gpu` 或 Windows 的 `onnxruntime-directml` 替换 `onnxruntime`，只保留其中一种。自动选择依次尝试 CUDA、DirectML 和 CPU，实际会话后端见日志。ASR 独立通过 CTranslate2 选择设备，Windows 缺少 cuBLAS 时可安装 `nvidia-cublas-cu12`。
+
+## 运行
 
 ```bash
-python main.py
-python main.py --ass sample.ass --video sample.mp4 --out translated.ass
-python main.py --no-asr        # 关闭语音识别
-python main.py --no-translate  # 仅识别原文，不翻译
-python main.py --positioning    # 翻译后为译文字幕判别位置（LLM 评分）
-python main.py --refresh       # 忽略缓存重新提取
+python main.py --video sample.mp4 --ass sample.ass --no-translate --positioning --work-dir work/demo --out work/demo/translated.ass
+python main.py --video sample.mp4 --ass sample.ass --out translated.ass
+python main.py --help
+python -m unittest discover -s tests -v
 ```
 
-默认配置在 `config.py`。API 配置（base_url / api_key / model）与
-`gemini_example.py` 保持一致，也可用环境变量 `AI_TRANSLATOR_API_KEY`
-覆盖。
+- 首次运行会从 `config.example.py` 创建 `config.py`。保留已有配置，缺失的视觉选项由 [settings.py](settings.py) 补齐。旧版 auto 和已移除的本地后端名称统一映射到 local。旧配置若显式关闭定位，使用 `--positioning` 开启。
+- 默认启用翻译。设置 `api_base_url`、`model`、`api_key` 或用环境变量 `AI_TRANSLATOR_API_KEY` 覆盖密钥。用 `glossary_path` 或 `glossary_dir` 与 `glossary_name` 指定术语表。
+- `--no-translate` 输出原文，保留已有 ASS 正文，不调用文本大模型。仅显式 `--ocr-backend llm` 会把画面交给视觉服务，即使关闭翻译也需要密钥。本地缺权重会报告具体路径。
+- `--ocr-preset fast|balanced|high_quality` 控制检测长边和复核范围。`--ocr-device auto|cpu|cuda|directml` 和 `--ocr-model-dir` 控制推理设备及权重。支持 `--no-ocr`、`--no-asr`、`--no-color-correction`、`--no-positioning`、`--positioning-gap 0.012`。可用 `--config` 传入 JSON 或 key=value 文件。
+- 默认保护人工位置。`--force-positioning` 允许替换静态位置和对齐标签。移动、绘图、变换和卡拉 OK 等特殊效果仍受保护。无安全位置时保留原布局。按字体度量估算边界，字体不可用时按字符宽度估算，复杂效果需要人工检查。
 
-## 日志
+## 字幕定位与颜色纠正
 
-日志默认写入 `logs/pipeline.log`，并同时打印到控制台。可通过 `config.py` 调整：
+在 `config.py` 的「模块开关」处独立设置这两项，默认均为 `True`。
 
-- `log_dir`：日志目录，默认 `logs`。
-- `log_file`：日志文件名，默认 `pipeline.log`。
-- `log_level`：`DEBUG` / `INFO` / `WARNING` / `ERROR`，默认 `INFO`。
-- `log_console`：是否同时输出到控制台，默认 `True`。
+| 配置项 | 设为 `False` 的效果 |
+|---|---|
+| `enable_positioning` | 保留原有位置和人工定位标签，跳过自动定位和自动排版换行 |
+| `enable_color_correction` | 保留事件原样式，不创建新样式。匹配轨道时仍可使用颜色信息 |
 
-大模型请求会记录模型、消息数量、耗时与 token 用量；`DEBUG` 级别还会记录消息摘要
-与响应前 500 字符。日志中的 API Key、token 等敏感字段会被自动脱敏。
+命令行参数优先于 `--config` 指定的配置文件，后者优先于 `config.py`。例如，临时只启用定位可用 `python main.py --positioning --no-color-correction`。
 
-## 目录结构
+下面三个参数按 ASS 画布尺寸计算，可在 `config.py` 中调整。
 
-```text
-main.py           流水线入口
-config.py         全局配置
-video/            帧抽取、音频抽取、ffmpeg 封装
-ass/              ASS 解析、标签处理、写回
-ocr/              图像预处理、OCR 识别、多帧汇总
-asr/              Whisper/faster-whisper 语音识别
-align/            时间轴匹配、字幕分组
-translate/        术语表、提示词、大模型翻译
-quality/          质量检查、审核清单
-positioning/      字幕定位（候选生成 + ffmpeg 渲染 + LLM 评分）
-output/           最终 ASS 导出
-logging_utils.py  日志配置与脱敏
-glossary.json     术语表
-```
+| 参数 | 默认值 | 作用 |
+|---|---:|---|
+| positioning_center_tolerance | 0.20 | 普通字幕中心距画面中线不超过画宽 20% 时优先居中。场景字和音效字最多吸附 5% |
+| positioning_x_tolerance | 0.05 | 同行稳定对白、旁白和注释在画宽 5% 内优先共用横坐标 |
+| positioning_row_tolerance | 0.05 | 画高 5% 内的稳定字幕行优先复用纵坐标 |
 
-## 中间产物（work/）
+定位时会检查共用坐标是否越界或碰撞。若定位对齐方式与最终 ASS 样式一致，只写入 `\pos`，存在差异时才添加 `\an`。已有人工定位默认保留。
 
-- `audio.wav`：抽取的 16kHz 单声道音频。
-- `frames/`：按事件抽取的代表帧。
-- `frames_full/`：全帧检测抽取的采样帧。
-- `frame_ocr.json` / `text_timeline.json` / `matched.json`：全帧识别与匹配缓存。
-- `ocr.json` / `asr.json`：旧裁剪模式与语音识别缓存（`--refresh` 可重新生成）。
-- 缓存按 OCR、ASR、时间轨和匹配阶段独立失效；修改 LLM 模型、温度或 API
-  配置不会清理已有缓存，需要重新识别时使用 `--refresh`。
-- `frames_full/.scan_meta.json` 记录扫图签名；配置变化或中断后可复用已有图片，
-  只补抽缺失帧。`frame_ocr.partial.json` 会定期保存 OCR 进度，并在下次启动时续跑。
-- `original.json` / `original_corrected.json`：判定与纠错后的原文。
-- `translated.json`：译文。
-- `quality_report.json` / `review.md`：质量报告与人工审核清单。
+## 数据与审核
 
-## 运行时日志（logs/）
+帧按 ASS 事件时长采样并合并去重，时间由帧号与视频 FPS 推算，适用于恒定帧率。每个轨道选取最多 5 张代表图。全局分配同时约束事件及其观测，定位仅采用事件内已绑定的观测。颜色按 CIE Lab ΔE76 匹配正文样式，保护特殊样式和行内覆盖。可靠新色只从指定的未定义模板复制，保留透明度和全部其他字段。输出先在临时文件中重新解析并校验。
 
-- `pipeline.log`：流水线步骤、网络请求、错误堆栈（自动滚动，保留最近 3 个备份）。
+每个视频建议单独指定 `--work-dir`。第 3 版阶段签名涵盖视频、时间轴、代码、权重及相关选项。更换识别权重复用检测和追踪，调整颜色阈值复用 OCR，修改定位间距复用原文与译文。布局每次根据实际正文、样式和 PlayRes 计算。`--refresh` 忽略缓存。旧版 JSON 不会被当作新结构加载。
 
+| 阶段 | 工作目录文件 |
+|---|---|
+| 检测、追踪 | detections.json、visual_tracks.json、selected_crops/ |
+| 识别、分类 | ocr_candidates.json、recognized_tracks.json、track_colors.json、track_classification.json |
+| 对齐、原文、翻译 | asr.json、matched.json、original.json、original_corrected.json、translated.json |
+| 样式与定位 | style_palette.json、color_corrections.json、generated_styles.json、positions.json |
+| 交付检查 | quality_report.json、review.md |
+
+检测文件记录解码色。轨道和样式决策使用视频色彩矩阵校正后的颜色。审核报告中事件 ID 从 0 开始，跳动指标为近邻同锚点字幕纵向位移超过画高 2.8% 的次数，碰撞和越界为几何估算。日志默认写入 `logs/pipeline.log`。工作目录包含原视频裁剪、语音和字幕，请妥善保存。
