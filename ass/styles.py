@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 _COLOR_RE = re.compile(
@@ -65,16 +65,25 @@ class AssStyle:
     prefix: str = ""
     line_index: int = -1
 
-    def clone(self, name, rgb):
+    def derive(self, name, rgb, outline=None):
+        """Copy the raw style, preserving alpha and untouched field formatting."""
         vals = list(self.values)
-        primary = self.columns.index("primarycolour")
-        old = vals[primary]
-        if not _COLOR_RE.fullmatch(old.strip()):
-            raise ValueError("模板主色必须为 &HAABBGGRR")
-        vals[primary] = re.sub(r"(?i)(?<=&H..)[a-f0-9]{6}", "%02X%02X%02X" % tuple(rgb[::-1]), old)
+        for field, color in (("primarycolour", rgb), ("outlinecolour", outline)):
+            if color is None:
+                continue
+            i = self.columns.index(field)
+            old = vals[i]
+            if not _COLOR_RE.fullmatch(old.strip()):
+                raise ValueError(f"模板 {field} 必须为 &HAABBGGRR")
+            if parse_ass_color(old) != tuple(color):
+                vals[i] = re.sub(r"(?i)(?<=&H..)[a-f0-9]{6}", "%02X%02X%02X" % tuple(color[::-1]), old)
         i = self.columns.index("name")
         vals[i] = vals[i].replace(self.name, name, 1)
-        return self.prefix + ",".join(vals)
+        return replace(self, name=name, primary=tuple(rgb), values=tuple(vals),
+                       outline=self.outline if outline is None else tuple(outline))
+
+    def clone(self, name, rgb, outline=None):
+        return self.prefix + ",".join(self.derive(name, rgb, outline).values)
 
 
 def parse_styles(ass) -> dict[str, AssStyle]:

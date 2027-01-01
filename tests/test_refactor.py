@@ -13,6 +13,7 @@ from ass import parse_ass, parse_styles, write_ass
 from color.decisions import decide
 from color.extractor import extract
 from color.multiframe import delta, fuse
+from color.outline import fuse_colors, measure_outline
 from main import Config, build_pipeline, main
 from ocr.pipeline import sampling
 from ocr.recognizer import Recognizer, vote
@@ -129,6 +130,129 @@ class ProjectTest(TestCase):
         m = match(PINK)
         m["color"]["confidence"] = .3
         self.assertFalse(decide(self.events, {0: m}, self.styles, self.cfg)[1])
+
+    def test_inner_stroke_and_white_core(self):
+        for fill, stroke in [(PINK, [0]*3), ([255]*3, [193, 28, 34])]:
+            crop = np.full((90, 280, 3), 128, np.uint8)
+            for i in range(15, 255, 30):
+                crop[10:70, i-4:i+27] = 255
+                crop[15:65, i:i+23] = stroke[::-1]
+                crop[20:60, i+5:i+18] = fill[::-1]
+            # A thick red outline can dominate the initial color estimate.
+            initial = stroke if fill == [255]*3 else fill
+            measured = measure_outline(crop, initial)
+            self.assertEqual(measured["outline"], stroke)
+            self.assertGreater(measured["outline_confidence"], .75)
+            c = dict(rgb=initial, fill=initial, confidence=.95)
+            c.update(measured)
+            result = fuse_colors([dict(color=c, frame_index=i) for i in (1, 1, 2)])
+            self.assertEqual(result["rgb"], fill)
+            self.assertEqual(result["outline"], stroke)
+            self.assertEqual(result["outline_frames"], 2)
+
+    def test_thin_stroke_and_unreliable_frames(self):
+        crop = np.full((50, 90, 3), 255, np.uint8)
+        crop[7:43, 31:59] = [4, 0, 0]
+        crop[8:42, 32:58] = PINK[::-1]
+        measured = measure_outline(crop, PINK)
+        self.assertEqual(measured["outline"], [0, 0, 0])
+        c = dict(rgb=PINK, confidence=.96, **measured)
+        colors = [c, c] + [dict(c, outline_confidence=.1)]*3
+        result = fuse_colors([dict(color=color, frame_index=i) for i, color in enumerate(colors)])
+        self.assertLessEqual(result["outline_confidence"], .4)
+        self.assertEqual(result["outline_frames"], 2)
+
+    def test_same_fill_reuse_matching_outline(self):
+        line = "Style: abc,&H00B39AF9,A#正文#1,090,Resource Han Rounded CN,&H00000000,140\n"
+        self.load(line + line.replace("A#", "B#").replace("00000000", "00FFFFFF"))
+        self.events[0].style = "A#正文#1"
+        m = match(PINK)
+        m["color"].update(outline=[255]*3, outline_confidence=.94, outline_frames=3)
+        decisions, generated, _ = decide(self.events, {0: m, 1: m}, self.styles, self.cfg)
+        self.assertFalse(generated)
+        for d in decisions.values():
+            self.assertEqual(d["target"], "B#正文#1")
+            self.assertEqual(d["outline_action"], "reuse")
+        self.events[0].style = "B#正文#1"
+        d = decide(self.events, {0: m}, self.styles, self.cfg)[0][0]
+        self.assertEqual((d["action"], d["outline_action"]), ("keep", "keep"))
+
+    def test_recheck_color_pair_after_style_creation(self):
+        self.load("Style: abc,&H009196F8,A#正文#1,090,Resource Han Rounded CN,&H00FFFFFF,140\n")
+        matches = {0: match([214, 144, 131]), 1: match([229, 167, 156])}
+        for m in matches.values():
+            m["color"].update(outline=[52, 42, 32], outline_confidence=.95, outline_frames=3)
+        for events in (self.events, self.events[::-1]):
+            d, generated, _ = decide(events, matches, self.styles, self.cfg)
+            self.assertEqual(len(generated), 1)
+            self.assertEqual(d[0]["target"], generated[0]["name"])
+            self.assertEqual(d[0]["action"], "reuse")
+            self.assertEqual(d[0]["outline_action"], "keep")
+        matches[0]["color"]["outline"] = [0, 255, 0]
+        d, _, _ = decide(self.events, matches, self.styles, self.cfg)
+        self.assertEqual(d[0]["target"], TEMPLATE)
+        self.assertTrue(d[0]["review"])
+
+    def test_outline_only_and_protected_events(self):
+        self.load("Style: abc,&H00B39AF9,A#正文#1,090,Resource Han Rounded CN,&H80000000,140\n")
+        self.events[0].style = "A#正文#1"
+        m = match(PINK)
+        m["color"].update(outline=[12, 120, 240], outline_confidence=.94, outline_frames=3)
+
+        def decision(**changes):
+            row = dict(m, color=dict(m["color"], **changes))
+            return decide(self.events, {0: row}, self.styles, self.cfg)[0][0]
+
+        self.assertEqual(decision()["outline_action"], "create")
+        self.assertEqual(decision()["action"], "create")
+        self.assertEqual(decision(outline_confidence=.3)["target"], "A#正文#1")
+        self.assertEqual(decision(outline_frames=1)["target"], "A#正文#1")
+        self.assertEqual(decision(outline_dynamic=True)["target"], "A#正文#1")
+        for tag in (r"{\3c&HFFFFFF&}", r"{\3a&H80&}", r"{\bord0}", r"{\xbord3}"):
+            self.events[0].text = tag + "字幕"
+            self.assertEqual(decision()["target"], "A#正文#1")
+        self.events[0].text = ""
+        self.styles[self.events[0].style].outline_w = 0
+        self.assertEqual(decision()["target"], "A#正文#1")
+
+    def test_outline_variant_roundtrip_and_reuse(self):
+        source = "A#正文#1"
+        self.load("Style: xyz,&H71b39af9,A#正文#1,083,Other Font,&H80000000,120\n",
+                  EVENTS.replace(TEMPLATE, source))
+        matches = {i: match([248, 154, 179]) for i in (0, 1)}
+        for i, row in matches.items():
+            row["color"].update(outline=[12+i, 120, 240], outline_confidence=.94, outline_frames=3)
+        d, generated, palette = decide(self.events, matches, self.styles, self.cfg)
+        self.assertEqual(len(generated), 1)
+        name = d[0]["target"]
+        self.assertEqual(d[1]["target"], name)
+        self.assertEqual(generated[0]["template"], source)
+        self.assertEqual(generated[0]["line"],
+                         f"Style: xyz,&H71b39af9,{name},083,Other Font,&H80F0780C,120")
+        self.assertEqual(palette[name].primary, tuple(PINK))
+        self.assertEqual(palette[name].outline, (12, 120, 240))
+        write_ass(self.ass, self.output, styles={i: x["target"] for i, x in d.items()}, generated=generated)
+        result = parse_ass(self.output)
+        styles = parse_styles(result)
+        self.assertEqual(styles[source].values, self.styles[source].values)
+        self.assertEqual(styles[name].values, palette[name].values)
+        self.assertEqual([e.text for e in result.events], [e.text for e in self.events])
+        self.assertFalse(decide(result.events, matches, styles, self.cfg)[1])
+
+    def test_new_fill_multiple_outlines_without_unused_style(self):
+        matches = {i: match(PINK) for i in (0, 1)}
+        for i, row in matches.items():
+            row["color"].update(outline=[[12, 120, 240], [255]*3][i], outline_confidence=.94,
+                                outline_frames=3)
+        d, generated, palette = decide(self.events, matches, self.styles, self.cfg)
+        self.assertEqual(len(generated), 2)
+        self.assertEqual(set(palette), {TEMPLATE, d[0]["target"], d[1]["target"]})
+        self.assertTrue(all(row["template"] == TEMPLATE for row in generated))
+        for i, row in matches.items():
+            variant = palette[d[i]["target"]]
+            self.assertEqual(variant.primary, tuple(PINK))
+            self.assertEqual(variant.outline, tuple(row["color"]["outline"]))
+        write_ass(self.ass, self.output, styles={i: x["target"] for i, x in d.items()}, generated=generated)
 
     def test_short_sampling_and_ctc(self):
         self.events[0].end_ms = 10
@@ -288,6 +412,7 @@ class ProjectTest(TestCase):
         obs = [observation(i, t, [.4, .8, .6, .88]) for i, t in enumerate((200, 700))]
         for o in obs:
             o["crop"] = None
+            o["color"].update(fill=PINK, outline=[12, 120, 240], outline_confidence=.96)
         tracks = [track(0, obs)]
         args = ["--config", str(config_file), "--ass", str(self.source), "--out", str(self.output),
                 "--work-dir", str(self.root), "--video", str(self.root/"fake.mp4"),
@@ -302,7 +427,10 @@ class ProjectTest(TestCase):
                     self.assertEqual(main(args), 0)
                     result = parse_ass(self.output)
                     self.assertEqual(r"\pos(" in result.events[0].text, position)
+                    self.assertNotIn(r"\3c", result.events[0].text)
                     self.assertEqual(result.events[0].style != TEMPLATE, color)
+                    self.assertEqual(parse_styles(result)[result.events[0].style].outline,
+                                     (12, 120, 240) if color else self.styles[TEMPLATE].outline)
                     self.assertEqual(len(parse_styles(result)), 1 + int(color))
             self.assertEqual(main(args + ["--positioning", "--color-correction"]), 0)
             event = parse_ass(self.output).events[0]

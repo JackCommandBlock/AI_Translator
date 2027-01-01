@@ -6,7 +6,8 @@ import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import csc_matrix
 
-from color.multiframe import delta, fuse
+from color.multiframe import delta
+from color.outline import fuse_colors
 from .postprocess import combinations_for, consolidate, hint, similarity
 
 
@@ -55,10 +56,14 @@ def _candidate(e, t, obs, speech, style):
     # Restrict even color evidence to the event, including both lines of a group.
     eligible = [i for i in t["representatives"] if i in ids]
     best = sorted(eligible or ids, key=lambda i: -obs[i]["sharpness"])[:5]
-    color = fuse([obs[i]["color"] for i in best])
+    color = fuse_colors([obs[i] for i in best])
     affinity = 0
     if style and color["rgb"] and color["confidence"] >= .6:
         affinity = max(0, 1-delta(style.primary, color["rgb"])/25)
+        if (color["outline"] and (color["outline_confidence"] or 0) >= .65
+                and not color["outline_dynamic"] and style.outline_w > 0):
+            stroke = max(0, 1-delta(style.outline, color["outline"])/25)
+            affinity = .65*affinity + .35*stroke
     target_y = (1-(style.alignment-1)//3*.5) if style else .9
     scores = dict(time=.32*coverage+.15*(1-center), speech=.34*spoken,
                   position=.13*(1-abs((y+b)/2-target_y)), style=.08*affinity,

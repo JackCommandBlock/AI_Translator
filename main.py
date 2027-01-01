@@ -14,7 +14,7 @@ import re
 import shutil
 import sys
 import time
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 
 from settings import upgrade
@@ -223,6 +223,7 @@ def build_pipeline(cfg: Config):
     from asr.pipeline import run_asr
     from ass import parse_ass, parse_styles, write_ass
     from color.calibration import calibrate
+    from color.outline import refine_outlines
     from color.decisions import decide
     from ocr.pipeline import run_ocr
     from output.exporter import finalize_text
@@ -241,11 +242,13 @@ def build_pipeline(cfg: Config):
     log("ASS %d 条事件，画布 %s", len(ass.events), ass.play_res)
     write(work/"style_palette.json", {n: asdict(s) for n, s in styles.items()})
     observations, tracks = run_ocr(cfg, ass, cache)
+    refine_outlines(cache, observations)
     calibrate(cfg, observations)
     asr = run_asr(cfg, ass, cache)
     key = signature(cache.video, cache.timeline, asr, tracks, observations,
-                    [(e.style, e.effect) for e in ass.events], styles, cfg.enable_multiline,
-                    code=["align/text_timeline.py", "align/postprocess.py", "color/multiframe.py"])
+                    [(e.style, e.effect, e.text) for e in ass.events], styles, cfg.enable_multiline,
+                    code=["align/text_timeline.py", "align/postprocess.py", "color/multiframe.py",
+                          "color/outline.py"])
     data = cache.load("match", key, "matched", "track_colors", "track_classification")
     if data:
         matched = {int(i): m for i, m in data[0].items()}
@@ -264,8 +267,8 @@ def build_pipeline(cfg: Config):
         decisions = {int(i): v for i, v in colors[0].items()}
         generated, palette = colors[1], dict(styles)
         for row in generated:
-            palette[row["name"]] = replace(styles[row["template"]], name=row["name"],
-                                           primary=tuple(row["rgb"]))
+            palette[row["name"]] = styles[row["template"]].derive(
+                row["name"], row["rgb"], row.get("outline"))
     else:
         decisions, generated, palette = decide(ass.events, matched, styles, cfg)
         cache.save("color", color_key, color_corrections=decisions, generated_styles=generated)

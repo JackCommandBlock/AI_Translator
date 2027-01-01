@@ -55,7 +55,7 @@ def write_ass(ass, output_path, texts=None, styles=None, generated=(), force_pos
     for item in generated:
         template = palette[item["template"]]
         name = item["name"]
-        if name in names or item["line"] != template.clone(name, item["rgb"]):
+        if name in names or item["line"] != template.clone(name, item["rgb"], item.get("outline")):
             raise ValueError("样式重名或模板字段变化")
         names.add(name)
         idx = max(s.line_index for s in palette.values() if s.columns == template.columns)

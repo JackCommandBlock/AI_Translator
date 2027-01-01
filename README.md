@@ -46,9 +46,15 @@ python -m unittest discover -s tests -v
 | 配置项 | 设为 `False` 的效果 |
 |---|---|
 | `enable_positioning` | 保留原有位置和人工定位标签，跳过自动定位和自动排版换行 |
-| `enable_color_correction` | 保留事件原样式，不创建新样式。匹配轨道时仍可使用颜色信息 |
+| `enable_color_correction` | 保留原样式和颜色标签，不新增样式或描边标签。匹配轨道时仍可使用颜色信息 |
 
 命令行参数优先于 `--config` 指定的配置文件，后者优先于 `config.py`。例如，临时只启用定位可用 `python main.py --positioning --no-color-correction`。
+
+开启颜色纠正后，程序分别从代表帧估计字芯和紧贴字芯的描边，优先复用两种颜色都匹配的正文样式。白字彩边按白色字芯和彩色描边处理。若有双层边框，只纠正内层。
+
+描边至少需要两个不同视频帧支持，置信度须达到 `color_min_confidence` 且不低于 0.75。所选样式的描边与实测值色差 ΔE76 不超过 10 时保留，超过 10 且不超过 15 时留待复核。超过 15 且文字对比度足够时，复制所选样式，仅替换名称和 `OutlineColour` 的 RGB，保留原主色、透明度、描边宽度和阴影。相同基础样式下的相近描边共用新样式。主色和描边均需新建时，从未定义模板直接生成最终配色。程序不自动添加行内 `\3c` 标签。已有手工颜色或描边标签、动态变色和匹配歧义的事件保留原设置。
+
+每行的两种 RGB、色差、置信度和处理方式可在 `color_corrections.json` 和 `review.md` 中查看。
 
 下面三个参数按 ASS 画布尺寸计算，可在 `config.py` 中调整。
 
@@ -62,14 +68,14 @@ python -m unittest discover -s tests -v
 
 ## 数据与审核
 
-帧按 ASS 事件时长采样并合并去重，时间由帧号与视频 FPS 推算，适用于恒定帧率。每个轨道选取最多 5 张代表图。全局分配同时约束事件及其观测，定位仅采用事件内已绑定的观测。颜色按 CIE Lab ΔE76 匹配正文样式，保护特殊样式和行内覆盖。可靠新色只从指定的未定义模板复制，保留透明度和全部其他字段。输出先在临时文件中重新解析并校验。
+帧按 ASS 事件时长采样并合并去重，时间由帧号与视频 FPS 推算，适用于恒定帧率。每个轨道选取最多 5 张代表图。全局分配同时约束事件及其观测，定位仅采用事件内已绑定的观测。颜色按 CIE Lab ΔE76 匹配正文样式，保护特殊样式和行内覆盖。新主色从指定的未定义模板复制，仅改描边时从主色已匹配的样式复制。输出先在临时文件中重新解析并校验。
 
 每个视频建议单独指定 `--work-dir`。第 3 版阶段签名涵盖视频、时间轴、代码、权重及相关选项。更换识别权重复用检测和追踪，调整颜色阈值复用 OCR，修改定位间距复用原文与译文。布局每次根据实际正文、样式和 PlayRes 计算。`--refresh` 忽略缓存。旧版 JSON 不会被当作新结构加载。
 
 | 阶段 | 工作目录文件 |
 |---|---|
 | 检测、追踪 | detections.json、visual_tracks.json、selected_crops/ |
-| 识别、分类 | ocr_candidates.json、recognized_tracks.json、track_colors.json、track_classification.json |
+| 识别、分类 | ocr_candidates.json、recognized_tracks.json、outline_samples.json、track_colors.json、track_classification.json |
 | 对齐、原文、翻译 | asr.json、matched.json、original.json、original_corrected.json、translated.json |
 | 样式与定位 | style_palette.json、color_corrections.json、generated_styles.json、positions.json |
 | 交付检查 | quality_report.json、review.md |

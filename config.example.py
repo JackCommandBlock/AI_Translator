@@ -42,7 +42,7 @@ class Config(VisualConfig):
     enable_translate: bool = True
     enable_review: bool = True
     enable_positioning: bool = True      # 自动定位字幕，False 保留原位置
-    enable_color_correction: bool = True  # 按实测颜色纠正样式，False 保留原样式且不新增样式
+    enable_color_correction: bool = True  # 同时纠正字芯和描边颜色，False 保留原样式和颜色标签
     force_refresh: bool = False
 
     # 字幕定位参数

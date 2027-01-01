@@ -7,7 +7,8 @@ import re
 import cv2
 import numpy as np
 
-from color.multiframe import delta, fuse
+from color.multiframe import delta
+from color.outline import fuse_colors
 from .visual_tracker import overlap
 
 
@@ -56,7 +57,7 @@ def classify(tracks, obs, root=None):
                      if t["visual_type"] == "subtitle")
     for t in tracks:
         samples = [obs[i] for i in t["representatives"]]
-        t["color"] = fuse([o["color"] for o in samples])
+        t["color"] = fuse_colors(samples)
         kind = next((o["content_type"] for o in samples if o["content_type"] != "unknown"), None)
         x, y, r, b = t["bbox"]
         visual = t["visual_type"]
@@ -83,6 +84,9 @@ def classify(tracks, obs, root=None):
 
 def _compatible(a, b):
     ca, cb = a["color"], b["color"]
+    if (min(ca.get("outline_confidence") or 0, cb.get("outline_confidence") or 0) >= .75
+            and ca.get("outline") and cb.get("outline") and delta(ca["outline"], cb["outline"]) > 15):
+        return False
     if min(ca["confidence"] or 0, cb["confidence"] or 0) < .6:
         return True
     return delta(ca["rgb"], cb["rgb"]) < 12

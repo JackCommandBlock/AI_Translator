@@ -40,13 +40,16 @@ def generate_review(report: QualityReport, events, translations: dict[int, str],
         lines.append("操作：确认 / 修改 / 跳过 / 重新翻译")
         lines.append("")
 
-    lines.extend(["## 逐事件诊断", "", "|事件|轨道|原样式 → 目标|RGB|ΔE76|颜色置信度|锚点|说明|",
-                  "|---|---|---|---|---|---|---|---|"])
+    lines.extend(["## 逐事件诊断", "",
+                  "|事件|轨道|原样式 → 目标|字芯 RGB|主色 ΔE76|主色置信度|描边 RGB|描边 ΔE76|描边置信度|描边处理|锚点|说明|",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|"])
     for row in report.events:
         d, p = row["style"], row["placement"]
         cells = [row["event_id"], row["track_ids"], d["original"]+" → "+d["target"],
-                 d["rgb"], d["delta_e"], d["confidence"], p["anchor"],
-                 " / ".join(filter(None, [row["ambiguity"], d["reason"], p["reason"]]))]
+                 d["rgb"], d["delta_e"], d["confidence"], d["outline"], d["outline_delta_e"],
+                 d["outline_confidence"], {"keep": "保留", "reuse": "复用样式", "create": "新建样式"}[
+                     d["outline_action"]], p["anchor"],
+                 " / ".join(filter(None, [row["ambiguity"], d["reason"], d["outline_reason"], p["reason"]]))]
         lines.append("|"+"|".join(str(v).replace("|", "／") for v in cells)+"|")
     text = "\n".join(lines)
     from pathlib import Path

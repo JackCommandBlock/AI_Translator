@@ -112,7 +112,8 @@ def add_diagnostics(report, ass, matched, observations, decisions, positions, tr
 
     counts = dict(matched=len(matched), observations=len(observations), tracks=len(tracks),
                   cross_window=0, overlaps=0, out_of_bounds=0, row_jumps=0,
-                  positioned=0, fallbacks=0, style_changes=0)
+                  positioned=0, fallbacks=0, style_changes=0,
+                  outline_reused=0, outline_created=0)
     previous = None
     for e in ass.events:
         i = e.id
@@ -130,7 +131,9 @@ def add_diagnostics(report, ass, matched, observations, decisions, positions, tr
         if m.get("ambiguity"):
             report.add(i, "ambiguous", m["ambiguity"])
         if d["review"]:
-            report.add(i, "color", d["reason"])
+            report.add(i, "color", "；".join(filter(None, [d["reason"], d.get("outline_reason")])))
+        counts["outline_reused"] += d.get("outline_action") == "reuse"
+        counts["outline_created"] += d.get("outline_action") == "create"
         if p["review"]:
             counts["fallbacks"] += 1
             report.add(i, "placement", p["reason"])
